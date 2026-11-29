@@ -2,7 +2,7 @@ import copy
 import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import release_watch as watch
 
@@ -52,6 +52,42 @@ class FakeHttp:
     def request(self, *args, **kwargs):
         self.calls.append((args, kwargs))
         return self.raw, {}
+
+
+class TransportTests(unittest.TestCase):
+    def server_error(self):
+        return watch.urllib.error.HTTPError("https://example.invalid/state", 500, "fixture", {}, None)
+
+    def test_get_failure_retries_once_and_recovers(self):
+        http = watch.Http()
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b"{}"
+        response.headers = {}
+        with patch.object(http.opener, "open", side_effect=[self.server_error(), response]) as opened, patch.object(watch.time, "sleep") as sleep:
+            raw, headers = http.request("STATE", "https://example.invalid/state")
+        self.assertEqual(raw, b"{}")
+        self.assertEqual(headers, {})
+        self.assertEqual(opened.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_get_retry_is_bounded_and_preserves_failure(self):
+        http = watch.Http()
+        with patch.object(http.opener, "open", side_effect=self.server_error()) as opened, patch.object(watch.time, "sleep") as sleep:
+            with self.assertRaisesRegex(watch.WatchError, "STATE_HTTP_500") as failure:
+                http.request("STATE", "https://example.invalid/state")
+        self.assertFalse(failure.exception.uncertain)
+        self.assertEqual(opened.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_ambiguous_post_has_no_automatic_retry(self):
+        http = watch.Http()
+        with patch.object(http.opener, "open", side_effect=self.server_error()) as opened, patch.object(watch.time, "sleep") as sleep:
+            with self.assertRaisesRegex(watch.WatchError, "PUSHOVER_HTTP_500") as failure:
+                http.request("PUSHOVER", "https://example.invalid/send", data=b"fixture", method="POST")
+        self.assertTrue(failure.exception.uncertain)
+        self.assertEqual(opened.call_count, 1)
+        sleep.assert_not_called()
 
 
 @patch.dict(os.environ, ENV)
@@ -174,8 +210,16 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("Authorization", headers)
 
     def test_advisory_failure_is_not_empty_success(self):
-        with self.assertRaisesRegex(watch.WatchError, "GITHUB_ADVISORIES_HTTP_403"):
-            watch.fetch_advisories(FakeHttp([watch.WatchError("GITHUB_ADVISORIES_HTTP_403")]))
+        for status in (403, 429, 503):
+            code = f"GITHUB_ADVISORIES_HTTP_{status}"
+            with self.subTest(status=status), self.assertRaisesRegex(watch.WatchError, code):
+                watch.fetch_advisories(FakeHttp([watch.WatchError(code)]))
+
+    def test_release_failure_is_not_empty_success(self):
+        for status in (403, 429, 503):
+            code = f"GITHUB_RELEASES_HTTP_{status}"
+            with self.subTest(status=status), self.assertRaisesRegex(watch.WatchError, code):
+                watch.fetch_releases(FakeHttp([watch.WatchError(code)]), (7, 3, 3))
 
     def test_collect_excludes_old_and_withdrawn_advisories(self):
         release = {"tag_name": "v7.3.3", "published_at": "2026-10-21T00:00:00Z", "body": "Baseline",
