@@ -3,12 +3,6 @@ name: No Stories Windows x64
 on:
   push:
     branches: [codex/no-stories, "codex/candidate/**"]
-    paths-ignore:
-      - 'docs/**'
-      - '.github/workflows/release-watch.yml'
-      - '.github/scripts/release_watch.py'
-      - '.github/scripts/test_release_watch.py'
-      - '.github/release-watch-config.json'
   workflow_dispatch:
     inputs:
       build_kind:
@@ -42,6 +36,11 @@ jobs:
     outputs:
       pipeline: ${{ steps.plan.outputs.pipeline }}
       base_commit: ${{ steps.plan.outputs.base_commit }}
+      change_scope: ${{ steps.plan.outputs.change_scope }}
+      native_required: ${{ steps.plan.outputs.native_required }}
+      windows_required: ${{ steps.plan.outputs.windows_required }}
+      diff_sha256: ${{ steps.plan.outputs.diff_sha256 }}
+      changed_paths: ${{ steps.plan.outputs.changed_paths }}
     steps:
       - name: Checkout exact source and history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -53,7 +52,17 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 Telegram/build/no-stories/ci.py plan
+          PUSH_BASE: ${{ github.event.before }}
+        run: python3 Telegram/build/no-stories/ci.py plan --manifest validation-plan.json
+
+      - name: Retain the source-bound candidate validation plan
+        if: steps.plan.outputs.pipeline == 'validation' && github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: validation-plan
+          path: validation-plan.json
+          if-no-files-found: error
+          retention-days: 90
 
   regression-models:
     needs: pipeline
@@ -65,20 +74,39 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Lint workflow syntax with the pinned validator
+        run: |
+          tools="$RUNNER_TEMP/tdesktop-actionlint"
+          mkdir -p "$tools"
+          curl --fail --show-error --location --retry 2 --max-time 60 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$tools/actionlint.tar.gz"
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$tools/actionlint.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$tools/actionlint.tar.gz" --directory "$tools" actionlint
+          "$tools/actionlint" -color .github/workflows/no-stories-windows.yml .github/workflows/release-watch.yml
+
+      - name: Validate the checked-in Watch configuration
+        run: python3 -c "import sys; sys.path.insert(0, '.github/scripts'); import release_watch; release_watch.load_config('.github/release-watch-config.json')"
+
       - name: Install focused verifier test dependencies
+        if: needs.pipeline.outputs.windows_required == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qt6-base-dev libssl-dev liblzma-dev
 
       - name: Check signed fork update artifacts and native verifier
+        if: needs.pipeline.outputs.windows_required == 'true'
         run: |
           python3 Telegram/build/no-stories/test_fork_update_tools.py
           python3 Telegram/build/no-stories/test_publish_update.py
           python3 Telegram/build/no-stories/test_fork_update_native.py
 
-      - name: Check extracted production behavior and object selection
+      - name: Check admission policy and Watch regressions
         run: |
-          python3 Telegram/build/no-stories/test_ci.py
+          python3 -m unittest discover -s Telegram/build/no-stories -p 'test_ci*.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_release_watch.py' -v
+
+      - name: Check extracted production behavior and object selection
+        if: needs.pipeline.outputs.windows_required == 'true'
+        run: |
           python3 Telegram/build/no-stories/test_changed.py
           python3 Telegram/build/no-stories/test_personal_userpics.py
           python3 Telegram/build/no-stories/test_strict_mute_order.py
@@ -88,7 +116,8 @@ jobs:
           python3 Telegram/build/no-stories/test_build.py --integration required
 
   windows:
-    name: Windows ${{ needs.pipeline.outputs.pipeline }}
+    name: Windows ${{ needs.pipeline.outputs.pipeline == 'production' && 'production' || 'compiler' }}
+    if: needs.pipeline.outputs.windows_required == 'true'
     needs: [pipeline, regression-models]
     runs-on: windows-2022
     timeout-minutes: 360
@@ -286,3 +315,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           compression-level: 0
+
+  admission:
+    name: Windows validation
+    if: always()
+    needs: [pipeline, regression-models, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout the exact source and validation baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require source regressions and the planned compiler result
+        env:
+          BASE_COMMIT: ${{ needs.pipeline.outputs.base_commit }}
+          CHANGE_SCOPE: ${{ needs.pipeline.outputs.change_scope }}
+          NATIVE_REQUIRED: ${{ needs.pipeline.outputs.native_required }}
+          WINDOWS_REQUIRED: ${{ needs.pipeline.outputs.windows_required }}
+          DIFF_SHA256: ${{ needs.pipeline.outputs.diff_sha256 }}
+          CHANGED_PATHS: ${{ needs.pipeline.outputs.changed_paths }}
+          PIPELINE_RESULT: ${{ needs.pipeline.result }}
+          REGRESSION_RESULT: ${{ needs.regression-models.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: python3 Telegram/build/no-stories/ci.py gate

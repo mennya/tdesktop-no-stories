@@ -69,8 +69,11 @@ Telegram update channels are excluded from this fork's updater. Production build
 require your own Telegram API credentials. See [update publication and recovery](docs/auto-updates.md).
 
 Updates are prepared in a `codex/candidate/` branch. Windows validation checks
-the actual changed sources, and release publication requires a successful run
-for that exact commit.
+the actual changed sources, and release publication requires a successful
+push-triggered run bound to that exact commit and release baseline. Changes
+limited to Watch files or Markdown documentation use Linux regression checks;
+they do not start a Windows runner or create client packages. Native, build,
+CI-policy and unknown changes retain the compiler checks.
 
 Daily upstream release monitoring runs in GitHub Actions and sends important
 update notices through Pushover. GitHub release and security-advisory requests

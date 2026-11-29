@@ -30,7 +30,7 @@ def run_record(run_id=20):
 
 
 def passed_jobs(_run_id):
-    return [{"name": name, "status": "completed", "conclusion": "success", "head_sha": HEAD} for name in ci.CHECKS]
+    return [{"name": name, "status": "completed", "conclusion": "success", "head_sha": HEAD} for name in ci.CHECKS | {"pipeline"}]
 
 
 class ValidationTests(unittest.TestCase):
@@ -104,7 +104,8 @@ class PromotionTests(unittest.TestCase):
         def git(_root, *args):
             calls.append(args)
             return responses.get(args, "")
-        with patch.object(ci, "git", git), patch.object(ci, "require_validation", return_value=run_record()):
+        checked = {**run_record(), "validation_plan": {"base_commit": BASE, "head_commit": HEAD, "change_scope": "native"}}
+        with patch.object(ci, "git", git), patch.object(ci, "require_validation", return_value=checked), patch.object(ci, "verify_checkout"):
             ci.promote(Path("."), HEAD, BASE)
         self.assertEqual(calls[-1], ("push", "origin", HEAD + ":refs/heads/" + ci.RELEASE_BRANCH))
 
@@ -146,7 +147,7 @@ class PlanTests(unittest.TestCase):
             git("commit", "-qam", "Candidate")
             head = git("rev-parse", "HEAD")
             output = root / "outputs"
-            env = {"GITHUB_REPOSITORY": ci.REPOSITORY, "GITHUB_SHA": head, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/" + ci.CANDIDATE_PREFIX + "test", "GITHUB_OUTPUT": str(output)}
+            env = {"GITHUB_REPOSITORY": ci.REPOSITORY, "GITHUB_SHA": head, "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/" + ci.CANDIDATE_PREFIX + "test", "GITHUB_OUTPUT": str(output), "GITHUB_RUN_ID": "99"}
             with patch.dict(os.environ, env, clear=True), patch.object(ci, "require_validation", side_effect=AssertionError("Candidate must not query production validation")):
                 ci.plan(root)
             self.assertIn("base_commit=" + base, output.read_text())

@@ -102,9 +102,21 @@ Run local checks with Python 3.12 or newer:
 python3 -m unittest discover -s .github/scripts -p 'test_release_watch.py' -v
 ```
 
-Changes confined to the workflow's listed monitor files or docs/** do not trigger
-an automatic Windows build. The root README is outside that filter. Publication
-still needs eligible candidate checks. In this repository, a successful manual
-validation alone did not satisfy protected-branch admission; use successful
-push-triggered candidate checks for publication.
-Actual application/build changes retain their existing build behavior.
+Every candidate push receives the required admission checks, including changes
+limited to the four Watch files or Markdown documentation. These changes run
+workflow linting, validation of the actual Watch configuration, and Watch and
+admission regression tests on Linux. The Windows compiler job is skipped, and
+an automatic release-branch push creates no client packages.
+
+The required check named Windows validation is an admission gate: it verifies
+the exact source classification and requires the actual compiler job whenever
+native inputs changed. A retained validation plan binds the base commit, head
+commit and real candidate run. Publication rechecks that plan and the current
+release base. Use the ordinary promotion command in
+[build instructions](building-no-stories.md); a manual Windows dispatch remains
+diagnostic and does not replace push-triggered admission.
+
+Client, updater, build, CI-policy and unrecognized changes retain native checks.
+Changing a Watch file into a symlink or renaming a native file into documentation
+also requires them. Manual dispatch of the Windows workflow explicitly requests
+native validation even at a Watch-only head.

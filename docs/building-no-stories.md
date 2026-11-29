@@ -14,10 +14,20 @@ paid runner or cache-storage increase is enabled automatically.
 
 Prepare each update in a `codex/candidate/<slug>` branch based on the current
 `codex/no-stories` head. Keep the upstream merge and personal changes in separate
-commits. A push starts a **validation** run with public test API configuration,
-the production MSVC/SDK and Release flags. Only the release branch can receive
-repository API credentials. Candidate runs finish with compilation and produce
-no installation packages.
+commits. Every push starts a **validation** run. Before any Windows setup, the
+planner compares the complete release-base-to-head Git diff, including file
+types and both sides of a rename.
+
+| Changed inputs | Validation |
+| --- | --- |
+| Only the four Watch files, root README or Markdown under docs | Linux workflow linting, actual Watch config validation, Watch and admission regressions; no Windows runner |
+| Native sources, headers, build recipes, resources, updater/publication tools, CI policy, unknown paths or nonregular files | The same checks plus actual MSVC/SDK, native updater tests, model checks and changed-source compilation |
+
+The Watch allowlist is the workflow, implementation, tests and configuration
+named in ci.py. Empty or ambiguous diffs take the native path. Native candidate
+runs use public test API configuration with the production MSVC/SDK and Release
+flags. Only the release branch can receive repository API credentials. Candidate
+runs produce no installation packages.
 
 The validation helper derives changed paths from Git and maps source files to
 real Release objects in `compile_commands.json`. Header, build recipe, resource,
@@ -26,26 +36,34 @@ Known macOS/Linux-only source files are excluded from Windows object selection.
 The compiler collects up to eight failures per validation run. Model tests remain
 an earlier logic check.
 
-After both `regression-models` and `Windows validation` succeed for the exact
-candidate head, promote it from the clean candidate checkout:
+The required context Windows validation is an admission gate that always runs.
+It rechecks the source plan and source regression results; native changes also
+require success from the separate Windows compiler job. A skipped or failed
+required compiler cannot become a passing admission result. The existing
+regression-models and Windows validation protection contexts remain unchanged.
+
+After both required checks succeed for the exact candidate head, promote it
+from the clean candidate checkout:
 
 ```sh
 python3 Telegram/build/no-stories/ci.py promote \
   --commit <full-checked-head> --expected-base <current-release-head>
 ```
 
-The helper requires the latest trusted candidate run to pass and checks that the
-release branch still matches the expected base before a normal fast-forward
-push. A moved base requires integration and fresh validation. Release-branch
-protection requires the same two GitHub Actions checks. The production workflow
-also verifies the exact candidate run before its Windows job can start.
+The helper requires the latest trusted candidate run to be a successful push.
+Its retained validation-plan artifact binds the repository, run, base and head,
+change class and diff digest. The helper verifies the artifact digest, actual
+job results and local Git changes before a normal fast-forward push. A changed
+base, missing/expired plan or foreign check fails admission and requires fresh
+validation. Plans are retained for 90 days. The production workflow verifies
+the same plan and push baseline before selecting its jobs.
 
 Source/build changes on the release branch then create **production** packages.
-Changes confined to the ignored documentation/monitor paths do not automatically
-trigger a build. A green manual dispatch alone did not satisfy this repository's
-protected-branch admission; publication needs successful push-triggered candidate
-checks. Manual dispatch remains useful for diagnostics, but does not replace
-those publication checks.
+Watch/Markdown-only release pushes finish with Linux admission and create no
+client packages; they need no manually cancelled production build. No required
+workflow is filtered out by changed paths. A manual Windows dispatch explicitly
+keeps native validation for diagnostics, but does not replace push-triggered
+candidate admission.
 Manual `build_kind=verification` on the release branch still produces clearly
 marked test packages after the same candidate check. The default is production.
 
@@ -208,7 +226,7 @@ it does not compile the application or exercise Qt painting or the UI.
 Run the strict-mute regression checks with the same Python/C++20 environment:
 
 ```sh
-python3 Telegram/build/no-stories/test_ci.py
+python3 -m unittest discover -s Telegram/build/no-stories -p 'test_ci*.py' -v
 python3 Telegram/build/no-stories/test_changed.py
 python3 Telegram/build/no-stories/test_strict_mute_order.py
 python3 Telegram/build/no-stories/test_strict_mute_unread.py
