@@ -61,6 +61,7 @@ jobs:
         with:
           name: validation-plan
           path: validation-plan.json
+          overwrite: true
           if-no-files-found: error
           retention-days: 90
 
