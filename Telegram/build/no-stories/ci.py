@@ -19,6 +19,10 @@ WORKFLOW = "no-stories-windows.yml"
 WORKFLOW_PATH = ".github/workflows/" + WORKFLOW
 CHECKS = {"regression-models", "Windows validation"}
 NATIVE_CHECK = "Windows compiler"
+SKIPPED_NATIVE_CHECK = (
+    "Windows ${{ (((needs.pipeline.outputs.pipeline == 'production') "
+    "&& 'production') || 'compiler') }}"
+)
 PLAN_ARTIFACT = "validation-plan"
 PLAN_FILE = "validation-plan.json"
 MAX_PLAN_ARCHIVE = 65536
@@ -256,13 +260,22 @@ def require_validation(head, request=api, download=github_bytes):
     if digest != "sha256:" + hashlib.sha256(data).hexdigest():
         raise ValidationError("Validation plan artifact digest does not match.")
     manifest = validate_manifest(read_manifest(data), run, head)
-    native = next((job for job in job_records[run["id"]] if job.get("name") == NATIVE_CHECK), {})
+    names = {NATIVE_CHECK}
+    if not manifest["native_required"]:
+        names.add(SKIPPED_NATIVE_CHECK)
+    matches = [job for job in job_records[run["id"]] if job.get("name") in names]
+    if len(matches) != 1:
+        raise ValidationError("Native compiler job identity is missing or ambiguous.")
+    native = matches[0]
     expected = "success" if manifest["native_required"] else "skipped"
     if (native.get("status") != "completed" or native.get("conclusion") != expected
             or native.get("head_sha") != head):
         raise ValidationError("Native compiler result does not match the validated source plan.")
     if manifest["native_required"] and "windows-2022" not in native.get("labels", []):
         raise ValidationError("Native compiler validation did not run on the required Windows runner.")
+    if not manifest["native_required"] and (
+            native.get("runner_id") not in (None, 0) or native.get("runner_name") not in (None, "")):
+        raise ValidationError("Skipped native validation unexpectedly allocated a runner.")
     return {**run, "validation_plan": manifest}
 
 

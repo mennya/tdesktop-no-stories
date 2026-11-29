@@ -222,6 +222,32 @@ class ArtifactAdmissionTests(unittest.TestCase):
                     with self.assertRaises(ci.ValidationError):
                         ci.require_validation(HEAD, fake.request, fake.download)
 
+    def test_skipped_job_preserves_unevaluated_name_in_live_github_api(self):
+        fake = FakeApi()
+        fake.records[-1].update(
+            name="Windows ${{ (((needs.pipeline.outputs.pipeline == 'production') && 'production') || 'compiler') }}",
+            runner_id=None, runner_name=None, labels=["windows-2022"],
+        )
+        ci.require_validation(HEAD, fake.request, fake.download)
+
+    def test_unevaluated_name_does_not_replace_native_compilation(self):
+        fake = FakeApi("native")
+        fake.records[-1]["name"] = ci.SKIPPED_NATIVE_CHECK
+        with self.assertRaises(ci.ValidationError):
+            ci.require_validation(HEAD, fake.request, fake.download)
+
+    def test_skipped_job_identity_cannot_be_ambiguous_or_arbitrary(self):
+        for variant in ("ambiguous", "arbitrary", "runner_id", "runner_name"):
+            fake = FakeApi()
+            if variant == "ambiguous":
+                fake.records.append({**fake.records[-1], "name": ci.SKIPPED_NATIVE_CHECK})
+            elif variant == "arbitrary":
+                fake.records[-1]["name"] = "Windows another job"
+            else:
+                fake.records[-1][variant] = 3 if variant == "runner_id" else "allocated"
+            with self.subTest(variant=variant), self.assertRaises(ci.ValidationError):
+                ci.require_validation(HEAD, fake.request, fake.download)
+
     def test_fast_scope_cannot_hide_missing_or_foreign_native_job(self):
         for change_record in ("missing", "foreign", "queued"):
             fake = FakeApi()
