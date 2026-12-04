@@ -1,13 +1,13 @@
 {
   "failures": {},
   "installed_tag": "v7.3.3",
-  "last_check_at": "2026-12-03T09:50:16+00:00",
+  "last_check_at": "2026-12-04T16:39:25+00:00",
   "last_counts": {
-    "changed": 0,
+    "changed": 2,
     "deferred": 0,
-    "model_calls": 0,
-    "notifications": 0,
-    "sources": 9
+    "model_calls": 2,
+    "notifications": 1,
+    "sources": 11
   },
   "last_status": "ok",
   "outbox": {
