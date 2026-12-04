@@ -25,6 +25,11 @@
       "at": "2026-11-23T19:51:59+00:00",
       "status": "sent",
       "url": "https://github.com/telegramdesktop/tdesktop/releases/tag/v7.4.6"
+    },
+    "release:v7.5.1:f86a9a24ceee7eae777df4a6ddc29f7d0f4a23a7e7bbdc85bd5535d78eb7dc3a": {
+      "at": "2026-12-04T16:39:22+00:00",
+      "status": "sending",
+      "url": "https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.1"
     }
   },
   "reviewed": {
