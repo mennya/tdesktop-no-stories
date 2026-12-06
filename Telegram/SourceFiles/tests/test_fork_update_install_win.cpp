@@ -31,10 +31,12 @@ struct Fixture {
 		Write(program / L"Telegram.exe", "old executable");
 		Write(program / L"build-info.json", "old manifest");
 		Write(program / L"modules/x64/d3d/test.dll", "old dll");
+		Write(program / L"modules/x64/TelegramWidgetHelper.exe", "old widget helper");
 		Write(program / L"TelegramForcePortable/tdata/settings", "account fixture; preserve");
 		Write(stage / L"Telegram.exe", "new executable");
 		Write(stage / L"build-info.json", "new manifest");
 		Write(stage / L"modules/x64/d3d/test.dll", "new dll");
+		Write(stage / L"modules/x64/TelegramWidgetHelper.exe", "new widget helper");
 		Write(stage / L"ready", "1");
 		Write(stage / L"tdata/version", "version fixture");
 	}
@@ -45,6 +47,8 @@ struct Fixture {
 		Check(Read(program / L"Telegram.exe") == "old executable", "previous executable retained");
 		Check(Read(program / L"build-info.json") == "old manifest", "previous manifest retained");
 		Check(Read(program / L"modules/x64/d3d/test.dll") == "old dll", "previous DLL retained");
+		Check(Read(program / L"modules/x64/TelegramWidgetHelper.exe") == "old widget helper",
+			"previous widget helper retained");
 		accountUnchanged();
 	}
 	void accountUnchanged() const {
@@ -75,6 +79,8 @@ int main() {
 		Check(Read(fixture.program / L"Telegram.exe") == "new executable", "new executable installed");
 		Check(Read(fixture.program / L"build-info.json") == "new manifest", "new manifest installed");
 		Check(Read(fixture.program / L"modules/x64/d3d/test.dll") == "new dll", "new DLL installed");
+		Check(Read(fixture.program / L"modules/x64/TelegramWidgetHelper.exe") == "new widget helper",
+			"new widget helper installed at its exact module path");
 		Check(result.recoveryDirectory.empty(), "successful backup retired");
 		fixture.accountUnchanged();
 	}
@@ -104,6 +110,16 @@ int main() {
 		fixture.unchanged();
 		Check(!fs::exists(fixture.program / L"fresh.dll"), "new file removed during rollback");
 		Check(result.recoveryDirectory.empty(), "complete rollback retired backup");
+	}
+	auto rejectedModule = 0;
+	for (const auto name : {L"modules/x64/Other.exe",
+			L"modules/x86/TelegramWidgetHelper.exe",
+			L"modules/x64/nested/TelegramWidgetHelper.exe"}) {
+		const auto fixture = Fixture(root / (L"unapproved module executable "
+			+ std::to_wstring(++rejectedModule)));
+		Write(fixture.stage / name, "must not be installed");
+		Check(!fixture.install().success, "only the exact x64 widget helper executable is allowed under modules");
+		fixture.unchanged();
 	}
 	{
 		const auto fixture = Fixture(root / L"account payload");

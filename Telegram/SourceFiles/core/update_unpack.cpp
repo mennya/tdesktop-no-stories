@@ -254,6 +254,7 @@ bool ExtractUpdateFiles(
 		const auto folded = name.toLower();
 		const auto programFile = (folded == QStringLiteral("telegram.exe"))
 			|| (folded == QStringLiteral("updater.exe"))
+			|| (folded == QStringLiteral("modules/x64/telegramwidgethelper.exe"))
 			|| (folded == QStringLiteral("build-info.json"))
 			|| (folded == QStringLiteral("license"))
 			|| (folded == QStringLiteral("legal"))

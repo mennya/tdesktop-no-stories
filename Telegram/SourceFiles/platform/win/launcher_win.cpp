@@ -191,6 +191,7 @@ bool Launcher::launchUpdater(UpdaterLaunch action) {
 	if (cExeName().isEmpty()) {
 		return false;
 	}
+#ifndef TDESKTOP_FORK_AUTOUPDATE
 	if (action == UpdaterLaunch::PerformUpdate) {
 		_updating = true;
 		switch (Core::prepareReadyUpdate()) {
@@ -202,6 +203,7 @@ bool Launcher::launchUpdater(UpdaterLaunch action) {
 			break;
 		}
 	}
+#endif
 
 	const auto binaryPath = (action == UpdaterLaunch::JustRelaunch)
 		? (cExeDir() + cExeName())

@@ -17,7 +17,8 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[3]
     release = root / "out" / "Release"
-    for executable in ("Telegram.exe", "Updater.exe", "Packer.exe"):
+    widget_helper = Path("modules/x64/TelegramWidgetHelper.exe")
+    for executable in ("Telegram.exe", "Updater.exe", "Packer.exe", widget_helper):
         if not (release / executable).is_file():
             sys.exit(f"Release {executable} was not produced.")
     kind = os.environ.get("BUILD_KIND", "production")
@@ -79,6 +80,7 @@ def main():
         "fork_build": counter, "signed": False, "update_signature": "Ed25519",
         "executable_sha256": sha256(stage / "Telegram.exe"),
         "updater_sha256": sha256(stage / "Updater.exe"),
+        "widget_helper_sha256": sha256(stage / widget_helper),
     }
     (stage / "build-info.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     with zipfile.ZipFile(output / (name + "-portable.zip"), "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:

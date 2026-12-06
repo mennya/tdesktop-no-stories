@@ -203,7 +203,7 @@ jobs:
 
       - name: Prepare dependencies including Release libraries
         shell: cmd
-        run: call TBuild\tdesktop\Telegram\build\prepare\win.bat silent qt6
+        run: call TBuild\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Remove disposable dependency build products
         run: ./TBuild/tdesktop/Telegram/build/no-stories/prune-dependencies.ps1

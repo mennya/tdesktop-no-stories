@@ -19,6 +19,7 @@ import zipfile
 
 KEY_ID = b"fork-stable-20261109"
 MAX_PAYLOAD = 256 * 1024 * 1024
+WIDGET_HELPER = "modules/x64/telegramwidgethelper.exe"
 REPOSITORY = "mennya/tdesktop-no-stories"
 
 
@@ -112,7 +113,7 @@ def program_file(name):
            or p.endswith((" ", ".")) for p in parts):
         return False
     folded = name.lower()
-    return (folded in {"telegram.exe", "updater.exe", "build-info.json", "legal", "license", "readme.txt"}
+    return (folded in {"telegram.exe", "updater.exe", "build-info.json", "legal", "license", "readme.txt", WIDGET_HELPER}
             or folded.endswith(".dll") and (len(parts) == 1 or parts[0].lower() == "modules"))
 
 
@@ -175,6 +176,7 @@ def payload_hashes(payload, expected_base):
 
 def portable_hashes(path, info):
     result, folded, total = {}, set(), 0
+    helper_hash = None
     with zipfile.ZipFile(path) as archive:
         if len(archive.infolist()) > 4096:
             raise UpdateError("Too many portable archive entries.")
@@ -202,12 +204,14 @@ def portable_hashes(path, info):
                     identity_found |= identity in carry + chunk
                     carry = chunk[-len(identity):]
                 result[name] = digest.hexdigest()
+                if name.lower() == WIDGET_HELPER:
+                    helper_hash = result[name]
                 if name == "Telegram.exe" and not identity_found:
                     raise UpdateError("Executable does not contain the configured fork build identity.")
             if name == "build-info.json":
                 if item.file_size > 4096 or json.loads(archive.read(item)) != info:
                     raise UpdateError("Portable build manifest differs from release manifest.")
-            if name in ("Telegram.exe", "Updater.exe"):
+            if name in ("Telegram.exe", "Updater.exe") or name.lower() == WIDGET_HELPER:
                 with archive.open(item) as stream:
                     header = stream.read(4096)
                     if len(header) < 64 or header[:2] != b"MZ":
@@ -222,6 +226,10 @@ def portable_hashes(path, info):
             or result.get("Updater.exe") != info.get("updater_sha256")
             or "build-info.json" not in result):
         raise UpdateError("Portable executable hashes or required files differ.")
+    if (version_base(info["version"]) >= 7005001
+            or helper_hash is not None or "widget_helper_sha256" in info):
+        if helper_hash is None or helper_hash != info.get("widget_helper_sha256"):
+            raise UpdateError("Portable widget helper hash or required file differs.")
     return result
 
 

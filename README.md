@@ -1,6 +1,6 @@
 # Telegram Desktop — No Stories
 
-Personal Windows x64 fork of Telegram Desktop, based on upstream **v7.4.1**.
+Personal Windows x64 fork of Telegram Desktop, based on upstream **v7.5.1**.
 It keeps messaging available while reducing visual distractions and allowing
 selected chats to stay quiet.
 

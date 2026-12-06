@@ -32,6 +32,7 @@ bool ProgramFile(const std::wstring &name) {
 		return false;
 	}
 	return (name == L"telegram.exe")
+		|| (name == L"modules/x64/telegramwidgethelper.exe")
 		|| (name == L"build-info.json")
 		|| (name == L"license") || (name == L"legal")
 		|| (name == L"readme.txt")

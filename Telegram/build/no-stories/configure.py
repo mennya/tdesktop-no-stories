@@ -46,7 +46,7 @@ def main():
         cache.write_text(contents, encoding="utf-8")
         subprocess.run([
             sys.executable, str(root / "Telegram" / "configure.py"),
-            "-G", "Ninja Multi-Config", "qt6", "-C", str(cache),
+            "-G", "Ninja Multi-Config", "-C", str(cache),
             "-DCMAKE_CONFIGURATION_TYPES=Release",
             "-DCMAKE_OBJECT_PATH_MAX=220",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",

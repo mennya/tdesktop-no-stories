@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include "base/unixtime.h"
 #include "base/weak_ptr.h"
+#include "core/fork_settings.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
 #include "data/data_stories.h"
@@ -253,5 +254,8 @@ void StoryDraftsBox(
 void ShowStoryDraftsBox(
 		not_null<Window::SessionController*> controller,
 		StoryDraftsBoxArgs args) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	controller->show(Box(StoryDraftsBox, controller, std::move(args)));
 }

@@ -16,6 +16,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/story_drafts_box.h"
 #include "chat_helpers/compose/compose_show.h"
 #include "core/file_utilities.h"
+#include "core/fork_settings.h"
 #include "core/mime_type.h"
 #include "data/data_channel.h"
 #include "data/data_document.h"
@@ -1231,6 +1232,9 @@ void ChooseStoryMedia(
 		StoryEditorDone done,
 		Fn<void()> selected,
 		Fn<bool()> valid) {
+	if (!Core::ForkSettings::kStoriesEnabled && !setup.preview) {
+		return;
+	}
 	const auto parent = controller->widget();
 	const auto premium = controller->session().premium();
 	const auto callback = [=](FileDialog::OpenResult &&result) {
@@ -1264,7 +1268,8 @@ void ChooseStoryMedia(
 }
 
 bool CanPostStory(not_null<PeerData*> peer) {
-	return peer->canPostStories()
+	return Core::ForkSettings::kStoriesEnabled
+		&& peer->canPostStories()
 		&& peer->session().appConfig().storiesPostingAvailable();
 }
 
@@ -1303,18 +1308,24 @@ bool CanRepostMessageToStory(not_null<HistoryItem*> item) {
 
 bool CanEditStory(not_null<Data::Story*> story) {
 	const auto peer = story->peer();
-	return (story->photo() || story->document())
+	return Core::ForkSettings::kStoriesEnabled
+		&& (story->photo() || story->document())
 		&& (story->mine() || peer->canEditStories());
 }
 
 bool CanEditStoryPrivacy(not_null<Data::Story*> story) {
-	return story->mine() && story->peer()->isSelf();
+	return Core::ForkSettings::kStoriesEnabled
+		&& story->mine()
+		&& story->peer()->isSelf();
 }
 
 void PostStory(
 		not_null<Window::SessionController*> controller,
 		not_null<PeerData*> peer,
 		CanSendStoryErrorContext ctx) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	if (ctx.setLoading) {
 		ctx.setLoading(true);
@@ -1352,6 +1363,9 @@ void PostStoryWithFile(
 		not_null<PeerData*> peer,
 		const QString &path,
 		StoryEditorSetup setup) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	setup.peer = peer->id;
 	session->api().stories().checkCanSend(peer, crl::guard(controller, [=](
@@ -1374,6 +1388,9 @@ void PostStoryWithFile(
 void PostStoryFromWebApp(
 		not_null<Window::SessionController*> controller,
 		WebAppStoryShare args) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	const auto self = session->user();
 	session->api().stories().checkCanSend(self, crl::guard(controller, [=](
@@ -1390,6 +1407,9 @@ void PostStoryWithMimeData(
 		not_null<Window::SessionController*> controller,
 		not_null<PeerData*> peer,
 		not_null<const QMimeData*> data) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	const auto setup = StoryEditorSetup{ .peer = peer->id };
 	const auto done = ShowSendBoxWhenEdited(controller, peer, 0);
@@ -1436,6 +1456,9 @@ void PostStoryWithMimeData(
 void PostStoryDraft(
 		not_null<Window::SessionController*> controller,
 		uint64 draftId) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	const auto drafts = &Drafts(controller);
 	const auto found = drafts->find(draftId);
@@ -1571,6 +1594,9 @@ void PostStoryDraft(
 void EditStory(
 		not_null<Window::SessionController*> controller,
 		not_null<Data::Story*> story) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	const auto id = story->fullId();
 	const auto origin = Data::FileOrigin(Data::FileOriginStory(id));
@@ -1743,6 +1769,9 @@ void EditStoryMedia(
 		StoryEditorSetup setup,
 		StoryEditorDone done,
 		Fn<bool()> valid) {
+	if (!Core::ForkSettings::kStoriesEnabled && !setup.preview) {
+		return;
+	}
 	const auto photo = [&](not_null<PhotoData*> photo) {
 		const auto media = photo->createMediaView();
 		media->wanted(Data::PhotoSize::Large, origin);
@@ -1818,6 +1847,9 @@ void EditStoryMedia(
 void EditStoryPrivacy(
 		std::shared_ptr<ChatHelpers::Show> show,
 		not_null<Data::Story*> story) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	show->showBox(Box(SendStoryBox, SendStoryBoxArgs{
 		.peer = story->peer(),
 		.editing = story,
@@ -1829,6 +1861,9 @@ void EditStoryPrivacy(
 void RepostStory(
 		not_null<Window::SessionController*> controller,
 		not_null<Data::Story*> story) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	const auto self = session->user();
 	const auto id = story->fullId();
@@ -1858,6 +1893,9 @@ void RepostStory(
 void RepostMessageToStory(
 		not_null<Window::SessionController*> controller,
 		not_null<HistoryItem*> item) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto session = &controller->session();
 	const auto self = session->user();
 	const auto itemId = item->fullId();

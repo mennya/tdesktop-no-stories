@@ -13,6 +13,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "boxes/story_drafts_box.h"
 #include "core/application.h"
 #include "core/core_settings.h"
+#include "core/fork_settings.h"
 #include "data/data_changes.h"
 #include "data/data_document.h"
 #include "data/data_document_media.h"
@@ -306,6 +307,9 @@ rpl::producer<Content> LastForPeer(not_null<PeerData*> peer) {
 void FillSourceMenu(
 		not_null<Window::SessionController*> controller,
 		const ShowMenuRequest &request) {
+	if (!Core::ForkSettings::kStoriesEnabled) {
+		return;
+	}
 	const auto owner = &controller->session().data();
 	const auto peer = owner->peer(PeerId(request.id));
 	const auto &add = request.callback;

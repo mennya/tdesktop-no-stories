@@ -127,7 +127,11 @@ void Bytes(QByteArray &to, const QByteArray &value) {
 	U32(to, quint32(value.size())); to += value;
 }
 
-QByteArray Envelope(const Key &key, Target target, quint64 version) {
+QByteArray Envelope(
+		const Key &key,
+		Target target,
+		quint64 version,
+		const QByteArray &payload = QByteArray("authenticated test payload")) {
 	const auto manifest = QJsonDocument(Manifest(key)).toJson(QJsonDocument::Compact);
 	auto result = QByteArray("TDUP");
 	U32(result, 2);
@@ -135,7 +139,6 @@ QByteArray Envelope(const Key &key, Target target, quint64 version) {
 	U64(result, version);
 	U64(result, quint64(QDateTime::currentSecsSinceEpoch()));
 	Bytes(result, manifest);
-	const auto payload = QByteArray("authenticated test payload");
 	const auto signature = key.sign(result + QCryptographicHash::hash(payload, QCryptographicHash::Sha256));
 	Bytes(result, key.sign(manifest));
 	U32(result, 1);
@@ -205,7 +208,35 @@ void Units() {
 	corrupt[corrupt.size() - 1] ^= 1;
 	Check(!verify(corrupt, running), "native verifier rejects damaged payload");
 	Check(!verify(Envelope(key, Target{Os::Windows, Arch::Arm}, version), running), "native verifier rejects other architecture");
-	for (const auto &name : {QStringLiteral("Telegram.exe"), QStringLiteral("TelegramForcePortable/tdata/key_data"),
+	const auto helperName = QStringLiteral("modules/x64/TelegramWidgetHelper.exe");
+	const auto helperBytes = QByteArray("authenticated widget helper");
+	auto helperPayload = QByteArray();
+	auto helperStream = QDataStream(&helperPayload, QIODevice::WriteOnly);
+	helperStream.setVersion(QDataStream::Qt_5_1);
+	helperStream << quint32(7004001) << quint32(1) << helperName
+		<< quint32(helperBytes.size()) << helperBytes;
+#ifndef Q_OS_WIN
+	helperStream << false;
+#endif
+	const auto helperBlob = Envelope(key, target, version, helperPayload);
+	const auto helperVerified = verify(helperBlob, running);
+	Check(helperVerified.has_value(), "native verifier authenticates widget helper bytes");
+	if (helperVerified) {
+		auto temporary = QTemporaryDir();
+		Check(ExtractUpdateFiles(helperVerified->envelope.payload, version, temporary.path()),
+			"authenticated widget helper extracts at its exact module path");
+		auto extracted = QFile(QDir(temporary.path()).filePath(helperName));
+		Check(extracted.open(QIODevice::ReadOnly) && extracted.readAll() == helperBytes,
+			"extracted widget helper matches authenticated bytes");
+	}
+	auto corruptHelper = helperBlob;
+	corruptHelper[corruptHelper.size() - 1] ^= 1;
+	Check(!verify(corruptHelper, running), "modified widget helper signature rejected");
+	for (const auto &name : {QStringLiteral("Telegram.exe"), helperName,
+			QStringLiteral("modules/x64/Other.exe"),
+			QStringLiteral("modules/x86/TelegramWidgetHelper.exe"),
+			QStringLiteral("modules/x64/nested/TelegramWidgetHelper.exe"),
+			QStringLiteral("TelegramForcePortable/tdata/key_data"),
 			QStringLiteral("tdata/settings"), QStringLiteral("../Telegram.exe")}) {
 		auto payload = QByteArray();
 		auto stream = QDataStream(&payload, QIODevice::WriteOnly);
@@ -216,7 +247,8 @@ void Units() {
 #endif
 		auto temporary = QTemporaryDir();
 		const auto accepted = ExtractUpdateFiles(payload, version, temporary.path());
-		Check(accepted == (name == QStringLiteral("Telegram.exe")), "native extraction excludes account data and traversal");
+		Check(accepted == (name == QStringLiteral("Telegram.exe") || name == helperName),
+			"native extraction limits executable modules and excludes account data and traversal");
 	}
 }
 
@@ -256,10 +288,16 @@ int VerifyRelease(const QString &directory, const QString &commit) {
 	Check(info.value(QStringLiteral("platform")).toString() == QStringLiteral("windows-x64"), "payload is Windows x64");
 	Check(info.value(QStringLiteral("version")).toString() == release->version, "payload application version matches feed");
 	Check(info.value(QStringLiteral("fork_build")).toDouble() == double(release->build), "payload fork revision matches feed");
-	for (const auto &name : {QStringLiteral("Telegram.exe"), QStringLiteral("Updater.exe")}) {
+	for (const auto &name : {QStringLiteral("Telegram.exe"), QStringLiteral("Updater.exe"),
+			QStringLiteral("modules/x64/TelegramWidgetHelper.exe")}) {
 		const auto bytes = Read(QDir(temporary.path()).filePath(name), 1024 * 1024 * 1024);
-		const auto field = (name == QStringLiteral("Telegram.exe")) ? QStringLiteral("executable_sha256") : QStringLiteral("updater_sha256");
-		Check(QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())
+		const auto field = (name == QStringLiteral("Telegram.exe"))
+			? QStringLiteral("executable_sha256")
+			: (name == QStringLiteral("Updater.exe"))
+			? QStringLiteral("updater_sha256")
+			: QStringLiteral("widget_helper_sha256");
+		Check(!bytes.isEmpty()
+			&& QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex())
 			== info.value(field).toString(), "payload executable matches build manifest hash");
 	}
 	return Failures ? 1 : 0;

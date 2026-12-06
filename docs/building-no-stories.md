@@ -1,6 +1,6 @@
 # Building Telegram No Stories for Windows
 
-This fork builds Windows x64 with Qt 6 from upstream stable tag **v7.4.1**.
+This fork builds Windows x64 with Qt 6 from upstream stable tag **v7.5.1**.
 The `No Stories Windows x64` workflow produces a Release executable, a portable
 ZIP, an unsigned installer and SHA-256 checksums. The first dependency build can
 take several hours. Later runs reuse separate build-tool, library and Qt caches.
@@ -135,6 +135,12 @@ remains available; always preserve `TelegramForcePortable`.
 The inherited upstream workflows are retained in `.github/upstream-workflows`,
 outside the Actions discovery directory, so their bots and multi-platform
 pipelines do not run for this fork branch.
+
+The Qt 6.12 build also ships the upstream isolated HTML-widget helper at
+`modules/x64/TelegramWidgetHelper.exe`. Packaging requires that helper and records
+its hash; the signed payload and installer retain the same relative path. The
+program-file allowlist admits this exact helper name rather than arbitrary
+executables under modules.
 
 ## Windows unread indicators
 

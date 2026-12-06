@@ -50,6 +50,9 @@ namespace {
 #ifdef TDESKTOP_DISABLE_AUTOUPDATE
 	error = u"Automatic updates are disabled in this build."_q;
 	return false;
+#elif defined TDESKTOP_FORK_AUTOUPDATE
+	error = u"Fork updates require a user-writable install directory."_q;
+	return false;
 #else // TDESKTOP_DISABLE_AUTOUPDATE
 	if (Core::BuildUpdateChannel == Core::Updates::Channel::CanaryPrivate) {
 		error = u"Private-canary builds do not support this mode."_q;
