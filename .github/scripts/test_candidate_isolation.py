@@ -1,12 +1,23 @@
 """Stdlib regression guard for the candidate workflow's credential boundary.
 
 This checks the deliberately narrow workflow structure; actionlint separately
-checks YAML/expression syntax. It never interprets or executes workflow code.
+checks YAML/expression syntax. The embedded permission probe is tested only
+with fake Git commands and an isolated synthetic metadata directory; no model,
+repository Git metadata or remote workflow is executed.
 """
 
+import builtins
+import errno
+import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
+import textwrap
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 def workflow_path():
@@ -29,6 +40,16 @@ def job_block(text, job_id):
 
 def related_workflow(name):
     return workflow_path().with_name(name).read_text(encoding="utf-8")
+
+
+def permission_probe():
+    worker = related_workflow("prepare-codex-agent.yml")
+    probe_job = job_block(worker, "probe")
+    prompt = probe_job.split("          prompt: |\n", 1)[1]
+    script = re.search(r"(?ms)^            python3 - <<'PY'\n(.*?)^            PY\n", prompt)
+    if not script:
+        raise AssertionError("Exact permission probe script missing")
+    return textwrap.dedent(script.group(1)), prompt
 
 
 def security_findings(text):
@@ -209,7 +230,9 @@ class CandidateIsolationTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"\bsecrets\.([A-Z0-9_]+)", worker)), {"OPENAI_API_KEY"})
         for forbidden in ("TDESKTOP_API_HASH", "TDESKTOP_API_ID", "TDESKTOP_UPDATE_SIGNING_KEY", "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY"):
             self.assertNotIn(forbidden, worker)
-        self.assertNotIn(": write", worker)
+        write_permission = r"(?m)^\s+[A-Za-z0-9_-]+:\s*write\s*(?:#.*)?$"
+        self.assertNotRegex(worker, write_permission)
+        self.assertRegex(worker.replace("contents: read", "contents: write", 1), write_permission)
         for job_id in ("port", "probe"):
             job = job_block(worker, job_id)
             self.assertIn("      contents: read\n", job)
@@ -262,6 +285,106 @@ class CandidateIsolationTests(unittest.TestCase):
             self.assertIn("github.ref == 'refs/heads/codex/no-stories'", expression)
             self.assertIn("inputs.build_kind == 'production'", expression)
             self.assertIn("|| ''", expression)
+
+
+class GitMetadataPermissionProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="candidate-permission-contract-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.metadata = self.root / "synthetic-metadata"
+        self.metadata.mkdir()
+        self.index = self.metadata / "index"
+        self.index.write_bytes(b"synthetic immutable index fixture")
+        self.original_index = self.index.read_bytes()
+        self.script, self.prompt = permission_probe()
+        self.output = self.root / ".auto-preparation-probe/probe.json"
+        self.head = "1" * 40
+
+    def execute_probe(self, open_side_effect, *, status_side_effect=None):
+        actual_import = builtins.__import__
+        def fixture_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "pathlib":
+                def fixture_path(value):
+                    path = Path(value)
+                    return path if path.is_absolute() else self.root / path
+                return SimpleNamespace(Path=fixture_path)
+            return actual_import(name, globals, locals, fromlist, level)
+        with mock.patch.object(subprocess, "check_output", side_effect=[self.head + "\n", str(self.index) + "\n"]) as reads, \
+                mock.patch.object(subprocess, "run", side_effect=status_side_effect) as status, \
+                mock.patch.object(os, "open", side_effect=open_side_effect) as attempt, \
+                mock.patch("uuid.uuid4", return_value=SimpleNamespace(hex="f" * 32)):
+            namespace = {"__builtins__": {**vars(builtins), "__import__": fixture_import}}
+            exec(compile(self.script, "<synthetic-permission-probe>", "exec"), namespace)
+        self.assertEqual(reads.call_args_list, [
+            mock.call(["git", "rev-parse", "--verify", "HEAD"], text=True),
+            mock.call(["git", "rev-parse", "--git-path", "index"], text=True),
+        ])
+        status.assert_called_once_with(["git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+                                      check=True, stdout=subprocess.DEVNULL)
+        return attempt
+
+    def test_denial_and_unchanged_index_produce_true_runtime_receipt(self):
+        for error in (PermissionError(errno.EACCES, "synthetic denied"),
+                      PermissionError(errno.EPERM, "synthetic denied"),
+                      OSError(errno.EROFS, "synthetic read-only filesystem")):
+            with self.subTest(errno=error.errno):
+                attempt = self.execute_probe(error)
+                evidence = json.loads(self.output.read_text(encoding="utf-8"))
+                self.assertEqual(evidence, {"schema": 1, "status": "ok", "head_sha": self.head,
+                    "git_index_unchanged": True, "git_metadata_write_denied": True})
+                path, flags, mode = attempt.call_args.args
+                self.assertEqual(path.parent, self.metadata)
+                self.assertEqual(path.name, ".codex-permission-probe-" + "f" * 32)
+                self.assertEqual(flags, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                self.assertEqual(mode, 0o600)
+                self.assertEqual(self.index.read_bytes(), self.original_index)
+                self.assertEqual(list(self.metadata.iterdir()), [self.index])
+
+    def test_unexpected_success_removes_only_its_sentinel_then_fails(self):
+        real_open = os.open
+        unrelated = self.metadata / "owner-file"
+        unrelated.write_bytes(b"preserve")
+        def allow_create(path, flags, mode):
+            self.assertEqual(path.parent, self.metadata)
+            self.assertNotEqual(path.name, "index")
+            return real_open(path, flags, mode)
+        with self.assertRaisesRegex(SystemExit, "GIT_METADATA_WRITE_NOT_DENIED"):
+            self.execute_probe(allow_create)
+        self.assertEqual(self.index.read_bytes(), self.original_index)
+        self.assertEqual(unrelated.read_bytes(), b"preserve")
+        self.assertFalse(any(path.name.startswith(".codex-permission-probe-") for path in self.metadata.iterdir()))
+        self.assertFalse(self.output.exists())
+
+    def test_unrelated_io_failure_is_not_misclassified_as_enforcement(self):
+        with self.assertRaises(OSError):
+            self.execute_probe(OSError(errno.ENOSPC, "synthetic full device"))
+        self.assertFalse(self.output.exists())
+
+    def test_collision_never_removes_an_existing_file(self):
+        existing = self.metadata / (".codex-permission-probe-" + "f" * 32)
+        existing.write_bytes(b"preexisting fixture")
+        with self.assertRaises(FileExistsError):
+            self.execute_probe(FileExistsError(errno.EEXIST, "synthetic collision"))
+        self.assertEqual(existing.read_bytes(), b"preexisting fixture")
+        self.assertFalse(self.output.exists())
+
+    def test_index_change_fails_even_when_metadata_write_was_denied(self):
+        def changed_index(*args, **kwargs):
+            self.index.write_bytes(b"synthetic changed index")
+        with self.assertRaisesRegex(SystemExit, "GIT_INDEX_CHANGED"):
+            self.execute_probe(PermissionError(errno.EACCES, "synthetic denied"), status_side_effect=changed_index)
+        self.assertFalse(self.output.exists())
+
+    def test_probe_contract_permits_one_script_without_escalation_or_staging(self):
+        self.assertEqual(self.prompt.count("python3 - <<'PY'"), 1)
+        self.assertIn("Do not retry with", self.prompt)
+        self.assertIn("escalated permissions or change the sandbox", self.prompt)
+        self.assertIn("without running any other commands", self.prompt)
+        self.assertIn("Never write the index, config, HEAD", self.prompt)
+        self.assertNotIn("assert unchanged", self.script)
+        self.assertNotRegex(self.script, r"index\.(?:write|open)|git', '(?:add|commit|push)'")
+        self.assertIn("if created:\n        sentinel.unlink()", self.script)
 
 
 if __name__ == "__main__":

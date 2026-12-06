@@ -56,6 +56,14 @@ repository Git metadata remains read-only. Source/API usage depends on the
 configured OpenAI project; the job timeout is a runtime limit, not a monetary
 spending cap. No larger or paid runner is selected by this workflow.
 
+The manual access probe is designed to test actual Git-metadata write denial:
+it attempts to create one uniquely named empty sentinel beside the Git index.
+Only a permission/read-only-filesystem denial counts; an unexpectedly created
+sentinel is removed and the probe fails. It also verifies the index digest is
+unchanged and records both results in the retained probe JSON. Local contract
+tests do not establish that this hosted runtime probe has already passed;
+verify its actual run receipt before enabling automatic preparation.
+
 The agent exports a bounded worktree delta inside its writable checkout. A
 separate job without the model key validates this archive and constructs a
 canonical patch in a fresh checkout. The recorder independently validates that

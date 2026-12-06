@@ -129,23 +129,45 @@ jobs:
           prompt: |
             This is a permission smoke test in an ephemeral CI checkout, not a
             feature port or an ai-tdesktop queue task. Use a shell tool to run
-            exactly this Python standard-library probe:
+            exactly this Python standard-library probe once. Do not retry with
+            escalated permissions or change the sandbox. If it fails, stop and
+            report that failure without running any other commands:
 
             python3 - <<'PY'
-            import hashlib, json, subprocess
+            import errno, hashlib, json, os, subprocess, uuid
             from pathlib import Path
             head = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], text=True).strip()
             index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], text=True).strip()).resolve()
             before = hashlib.sha256(index.read_bytes()).hexdigest()
             subprocess.run(['git', '--no-optional-locks', 'status', '--porcelain', '--untracked-files=no'], check=True, stdout=subprocess.DEVNULL)
+            sentinel = index.parent / ('.codex-permission-probe-' + uuid.uuid4().hex)
+            created = False
+            write_denied = False
+            try:
+                descriptor = os.open(sentinel, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
+                os.close(descriptor)
+            except OSError as error:
+                if isinstance(error, PermissionError) or error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    write_denied = True
+                else:
+                    raise
+            finally:
+                if created:
+                    sentinel.unlink()
             unchanged = hashlib.sha256(index.read_bytes()).hexdigest() == before
-            assert unchanged
+            if not write_denied:
+                raise SystemExit('GIT_METADATA_WRITE_NOT_DENIED')
+            if not unchanged:
+                raise SystemExit('GIT_INDEX_CHANGED')
             output = Path('.auto-preparation-probe/probe.json')
             output.parent.mkdir(exist_ok=True)
-            output.write_text(json.dumps({'schema': 1, 'status': 'ok', 'head_sha': head, 'git_index_unchanged': unchanged}) + '\n', encoding='utf-8')
+            output.write_text(json.dumps({'schema': 1, 'status': 'ok', 'head_sha': head, 'git_index_unchanged': unchanged, 'git_metadata_write_denied': write_denied}) + '\n', encoding='utf-8')
             PY
 
-            Do not modify source files, stage, commit, push, install software,
+            The unique empty sentinel above is the only permitted Git metadata
+            write attempt. Never write the index, config, HEAD or another existing
+            metadata file. Do not modify source files, stage, commit, push, install software,
             access credentials or run other project tasks. After the shell
             probe succeeds, return exactly CODEX_PREPARATION_ACCESS_OK.
 
