@@ -70,6 +70,19 @@ def security_findings(text):
     return findings
 
 
+def cache_policy_findings(candidate, production):
+    """Keep branch copies from evicting dependency caches used by later builds."""
+    pattern = r"(?m)^\s+uses:\s+(actions/cache[^\s]+)\s*$"
+    candidate_actions = re.findall(pattern, candidate)
+    production_actions = re.findall(pattern, production)
+    findings = []
+    if len(candidate_actions) != 3 or any(not action.startswith("actions/cache/restore@") for action in candidate_actions):
+        findings.append("candidate_must_only_restore_three_caches")
+    if sum(action.startswith("actions/cache/save@") for action in production_actions) != 3:
+        findings.append("production_must_refresh_three_caches")
+    return findings
+
+
 class CandidateIsolationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -100,6 +113,24 @@ class CandidateIsolationTests(unittest.TestCase):
                          {"contents: read", "actions: read"})
         self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", self.text), ["ubuntu-24.04", "windows-2022", "ubuntu-24.04"])
         self.assertNotIn("self-hosted", self.text)
+
+    def test_dependency_cache_restores_are_shared_but_only_production_saves(self):
+        parent = related_workflow("no-stories-windows.yml")
+        production = job_block(parent, "windows")
+        self.assertEqual(cache_policy_findings(self.text, production), [])
+        self.assertIn("if: github.ref == 'refs/heads/codex/no-stories'", production)
+        parent_steps = dict(steps(production))
+        for name in ("Restore build tools", "Restore Release dependencies", "Restore Qt Release dependencies"):
+            self.assertEqual(self.step_map[name].strip(), parent_steps[name].strip(), name)
+
+    def test_cache_guard_rejects_candidate_writes_and_missing_production_refresh(self):
+        production = job_block(related_workflow("no-stories-windows.yml"), "windows")
+        restore = "uses: actions/cache/restore@"
+        for replacement in ("uses: actions/cache/save@", "uses: actions/cache@"):
+            changed = self.text.replace(restore, replacement, 1)
+            self.assertIn("candidate_must_only_restore_three_caches", cache_policy_findings(changed, production))
+        without_refresh = production.replace("uses: actions/cache/save@", "uses: actions/cache/restore@", 1)
+        self.assertIn("production_must_refresh_three_caches", cache_policy_findings(self.text, without_refresh))
 
     def test_call_contract_exposes_only_fixed_inputs_and_result_outputs(self):
         inputs = self.text.split("    inputs:\n", 1)[1].split("    outputs:\n", 1)[0]

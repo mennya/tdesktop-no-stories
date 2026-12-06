@@ -88,6 +88,13 @@ Production execution is a different job bound to the protected release ref;
 its mode and credential expressions come from immutable workflow inputs rather
 than environment values writable by candidate programs.
 
+Candidate runs restore existing dependency caches, including the protected
+default-branch caches, and never save branch-scoped copies. Those copies compete
+for the repository's cache quota. Reviewed protected-release production builds
+refresh the default caches; a candidate with new dependency inputs may rebuild
+them on repeated checks until the reviewed inputs reach production. Cache limits
+are unchanged; no paid limit increase is enabled.
+
 The candidate runs the existing regression/native checks,
 builds the full Release, and produces separately named verification packages
 and startup evidence. It does not create a signed update envelope or successor

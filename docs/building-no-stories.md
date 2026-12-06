@@ -10,6 +10,16 @@ libraries and generated sources remain intact. The standard hosted runner has
 limited storage, so these cleanup and cache boundaries must be preserved. No
 paid runner or cache-storage increase is enabled automatically.
 
+## Dependency cache ownership
+
+Candidate validation and manual diagnostics restore existing caches, including
+those on the protected default branch, and do not save branch-scoped copies.
+Large branch copies compete with the default caches for the repository's quota.
+Reviewed protected-release production builds retain the three cache-save steps
+and refresh the default tools, library and Qt caches. New dependency inputs may
+therefore rebuild on repeated candidate runs until the reviewed inputs reach
+production. This policy does not enable a paid limit increase.
+
 ## Build modes
 
 Prepare each update in a `codex/candidate/<slug>` branch based on the current

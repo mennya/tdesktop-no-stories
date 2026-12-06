@@ -236,34 +236,6 @@ jobs:
           TDESKTOP_API_HASH: ''
         run: ./TBuild/tdesktop/Telegram/build/no-stories/prune-dependencies.ps1
 
-      - name: Save build tools before compiling application
-        if: steps.tools-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: TBuild/ThirdParty
-          key: tools-${{ env.CACHE_KEY }}
-
-      - name: Save Release dependencies before compiling application
-        if: steps.libraries-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            TBuild/Libraries/win64/*
-            !TBuild/Libraries/win64/cache_keys
-            !TBuild/Libraries/win64/[qQ]t[_-]*
-            TBuild/Libraries/win64/cache_keys/*
-            !TBuild/Libraries/win64/cache_keys/[qQ]t[_-]*
-          key: release-libraries-v2-${{ env.CACHE_KEY }}
-
-      - name: Save Qt dependencies before compiling application
-        if: steps.qt-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: |
-            TBuild/Libraries/win64/[qQ]t[_-]*
-            TBuild/Libraries/win64/cache_keys/[qQ]t[_-]*
-          key: release-qt-v2-${{ env.CACHE_KEY }}
-
       - name: Configure verification fork with public test credentials
         env:
           PIPELINE: validation
