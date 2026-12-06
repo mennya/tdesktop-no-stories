@@ -64,8 +64,16 @@ unchanged and records both results in the retained probe JSON. Local contract
 tests do not establish that this hosted runtime probe has already passed;
 verify its actual run receipt before enabling automatic preparation.
 
-The agent exports a bounded worktree delta inside its writable checkout. A
-separate job without the model key validates this archive and constructs a
+The agent exports a bounded worktree delta inside its writable checkout. Before
+upload, a trusted controller outside that checkout opens the expected input
+without following links, requires a regular file, bounds its bytes and validates
+the archive against the trusted request. It seals a checked copy in a sibling
+directory outside the model's writable roots. Probe JSON is validated against
+an exact schema and reconstructed there before upload. Both model modes use the
+candidate checkout as their writable workspace; preflight rejects overlap with
+trusted code, sealed output or workflow-command files.
+
+A separate job without the model key validates the sealed archive and constructs a
 canonical patch in a fresh checkout. The recorder independently validates that
 patch in another fresh checkout before creating only a
 `codex/candidate/auto-*` branch. It applies source changes to the Git index and

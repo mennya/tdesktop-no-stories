@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      TMPDIR: /tmp
     steps:
       - name: Validate the worker's immutable caller binding
         env:
@@ -68,6 +70,11 @@ jobs:
       - name: Start the pinned upstream merge and preserve controls
         run: python3 trusted/.github/scripts/prepare_candidate.py start --request request/request.json --repo candidate
 
+      - name: Verify the writable workspace and protected artifact destination
+        env:
+          TRUSTED_WORKSPACE: ${{ github.workspace }}
+        run: /usr/bin/python3 -I trusted/.github/scripts/prepare_artifact.py preflight --workspace "$TRUSTED_WORKSPACE" --repo candidate
+
       - name: Port personal features in an isolated Linux job
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec
         with:
@@ -80,12 +87,16 @@ jobs:
           allow-bots: true
           effort: medium
 
+      - name: Seal and validate the model delta before artifact upload
+        env:
+          TRUSTED_WORKSPACE: ${{ github.workspace }}
+        run: /usr/bin/python3 -I trusted/.github/scripts/prepare_artifact.py delta --workspace "$TRUSTED_WORKSPACE" --repo candidate --request request/request.json
+
       - name: Retain the untrusted worktree delta for independent validation
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: agent-worktree-delta-${{ inputs.artifact_attempt }}
-          path: candidate/.auto-preparation-output/delta.zip
-          include-hidden-files: true
+          path: sealed-agent/delta.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -96,6 +107,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    env:
+      TMPDIR: /tmp
     steps:
       - name: Validate the worker's immutable caller binding
         env:
@@ -113,16 +126,33 @@ jobs:
               raise SystemExit('UNTRUSTED_OR_REPLAYED_CODEX_WORKER')
           PY
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Checkout the exact probe source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.base_sha }}
           persist-credentials: false
           sparse-checkout: .github
+          path: candidate
+
+      - name: Checkout the trusted artifact controller separately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.base_sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+          path: trusted
+
+      - name: Verify the probe workspace and protected artifact destination
+        env:
+          TRUSTED_WORKSPACE: ${{ github.workspace }}
+        run: /usr/bin/python3 -I trusted/.github/scripts/prepare_artifact.py preflight --workspace "$TRUSTED_WORKSPACE" --repo candidate
+
       - name: Check Codex access and workspace tool execution
         uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           codex-version: '0.174.0'
+          working-directory: candidate
           permission-profile: ':workspace'
           safety-strategy: drop-sudo
           effort: low
@@ -171,11 +201,16 @@ jobs:
             access credentials or run other project tasks. After the shell
             probe succeeds, return exactly CODEX_PREPARATION_ACCESS_OK.
 
+      - name: Validate and canonically seal the model probe before upload
+        env:
+          TRUSTED_WORKSPACE: ${{ github.workspace }}
+          WORKER_BASE: ${{ inputs.base_sha }}
+        run: /usr/bin/python3 -I trusted/.github/scripts/prepare_artifact.py probe --workspace "$TRUSTED_WORKSPACE" --repo candidate --head-sha "$WORKER_BASE"
+
       - name: Retain the sandbox probe for independent inspection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: codex-permission-probe-${{ github.run_attempt }}
-          path: .auto-preparation-probe/probe.json
-          include-hidden-files: true
+          path: sealed-probe/probe.json
           if-no-files-found: error
           retention-days: 7

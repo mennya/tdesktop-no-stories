@@ -292,6 +292,43 @@ class CandidateIsolationTests(unittest.TestCase):
             self.assertIn("persist-credentials: false", first)
             self.assertLess(first.index("UNTRUSTED_OR_REPLAYED_CODEX_WORKER"), first.index("uses: openai/codex-action@"))
 
+    def test_model_output_is_sealed_before_upload_outside_both_writable_checkouts(self):
+        worker = related_workflow("prepare-codex-agent.yml")
+        for job_id, command, upload_path in (("port", "delta", "sealed-agent/delta.zip"),
+                                             ("probe", "probe", "sealed-probe/probe.json")):
+            job = job_block(worker, job_id)
+            self.assertIn("    env:\n      TMPDIR: /tmp\n", job)
+            job_steps = steps(job)
+            checkouts = [body for _, body in job_steps if "uses: actions/checkout@" in body]
+            self.assertEqual(len(checkouts), 2)
+            self.assertEqual({re.search(r"(?m)^          path: (.+)$", body).group(1)
+                              for body in checkouts}, {"candidate", "trusted"})
+            for body in checkouts:
+                self.assertIn("ref: ${{ inputs.base_sha }}", body)
+                self.assertIn("persist-credentials: false", body)
+            codex = next(body for _, body in job_steps if "uses: openai/codex-action@" in body)
+            preflight = next(body for _, body in job_steps if "prepare_artifact.py preflight " in body)
+            seal = next(body for _, body in job_steps if "prepare_artifact.py " + command + " " in body)
+            upload = next(body for _, body in job_steps if "uses: actions/upload-artifact@" in body)
+            self.assertIn("          working-directory: candidate\n", codex)
+            self.assertNotIn("--add-dir", job)
+            self.assertLess(job.index(preflight), job.index(codex))
+            self.assertLess(job.index(codex), job.index(seal))
+            self.assertLess(job.index(seal), job.index(upload))
+            for controller in (preflight, seal):
+                self.assertIn("/usr/bin/python3 -I trusted/.github/scripts/prepare_artifact.py", controller)
+                self.assertIn("TRUSTED_WORKSPACE: ${{ github.workspace }}", controller)
+                self.assertIn('--workspace "$TRUSTED_WORKSPACE" --repo candidate', controller)
+            paths = re.findall(r"(?m)^          path: (.+)$", upload)
+            self.assertEqual(paths, [upload_path])
+            self.assertNotIn("include-hidden-files", upload)
+            self.assertNotIn(".auto-preparation", upload)
+            if command == "probe":
+                self.assertIn("WORKER_BASE: ${{ inputs.base_sha }}", seal)
+                self.assertIn('--head-sha "$WORKER_BASE"', seal)
+            else:
+                self.assertIn("--request request/request.json", seal)
+
     def test_production_worker_and_sensitive_steps_use_immutable_release_ref_guards(self):
         parent = related_workflow("no-stories-windows.yml")
         self.assertIn("    if: github.ref == 'refs/heads/codex/no-stories'\n", job_block(parent, "production-models"))
