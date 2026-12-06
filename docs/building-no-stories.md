@@ -26,8 +26,14 @@ types and both sides of a rename.
 The Watch allowlist is the workflow, implementation, tests and configuration
 named in ci.py. Empty or ambiguous diffs take the native path. Native candidate
 runs use public test API configuration with the production MSVC/SDK and Release
-flags. Only the release branch can receive repository API credentials. Candidate
-runs produce no installation packages.
+flags. Candidate regressions and Windows code run in a reusable workflow without
+forwarded secrets or environments; its automatic token is read-only. Production
+API credentials are available only in the separate protected-release job.
+Ordinary push checks produce no installation packages. Manual candidate diagnostics
+with `verification_packages=true` additionally build test-credential packages and
+an isolated startup smoke, retained separately from production artifacts. See
+[automatic preparation](automatic-preparation.md) for the selection, credential
+and owner-confirmation boundaries.
 
 The validation helper derives changed paths from Git and maps source files to
 real Release objects in `compile_commands.json`. Header, build recipe, resource,

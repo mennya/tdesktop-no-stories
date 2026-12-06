@@ -58,6 +58,13 @@ unchanged until the owner has completed the compatible manual installation.
 
 ## Build and publish
 
+[Automatic update preparation](automatic-preparation.md) creates only candidate
+source and verification artifacts. It never promotes the release branch or calls
+this publisher. Publishing requires an explicit owner instruction identifying
+the candidate, followed by the existing reviewed push-admission procedure.
+A prepared or verified candidate does not change the owner-confirmed installed
+baseline or authorize a discovery-feed change.
+
 A checked production build creates a bootstrap and an incremental successor from
 the same source commit. Only the generated fork-counter translation unit needs
 recompilation for the successor. The pair allows an actual update test without

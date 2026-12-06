@@ -19,6 +19,8 @@ WORKFLOW = "no-stories-windows.yml"
 WORKFLOW_PATH = ".github/workflows/" + WORKFLOW
 CHECKS = {"regression-models", "Windows validation"}
 NATIVE_CHECK = "Windows compiler"
+REUSABLE_NATIVE_CHECK = "candidate-checks / Windows compiler"
+REUSABLE_REGRESSION_CHECK = "candidate-checks / regression-models"
 SKIPPED_NATIVE_CHECK = (
     "Windows ${{ (((needs.pipeline.outputs.pipeline == 'production') "
     "&& 'production') || 'compiler') }}"
@@ -260,13 +262,26 @@ def require_validation(head, request=api, download=github_bytes):
     if digest != "sha256:" + hashlib.sha256(data).hexdigest():
         raise ValidationError("Validation plan artifact digest does not match.")
     manifest = validate_manifest(read_manifest(data), run, head)
-    names = {NATIVE_CHECK}
+    # Reusable workflows prefix inner job names with the exact caller job id.
+    # Keep the former explicit compiler identity for still-retained legacy
+    # push plans, never accept arbitrary suffix/prefix matches.
+    names = {NATIVE_CHECK, REUSABLE_NATIVE_CHECK}
     if not manifest["native_required"]:
         names.add(SKIPPED_NATIVE_CHECK)
     matches = [job for job in job_records[run["id"]] if job.get("name") in names]
     if len(matches) != 1:
         raise ValidationError("Native compiler job identity is missing or ambiguous.")
     native = matches[0]
+    reusable_regressions = [job for job in job_records[run["id"]]
+                            if job.get("name") == REUSABLE_REGRESSION_CHECK]
+    if native.get("name") == REUSABLE_NATIVE_CHECK:
+        if (len(reusable_regressions) != 1
+                or reusable_regressions[0].get("status") != "completed"
+                or reusable_regressions[0].get("conclusion") != "success"
+                or reusable_regressions[0].get("head_sha") != head):
+            raise ValidationError("Reusable source regression job did not succeed for this commit.")
+    elif reusable_regressions:
+        raise ValidationError("Validation mixes legacy and reusable job identities.")
     expected = "success" if manifest["native_required"] else "skipped"
     if (native.get("status") != "completed" or native.get("conclusion") != expected
             or native.get("head_sha") != head):

@@ -38,7 +38,10 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
       - name: Test classification, source parsing and notification state
-        run: python3 -m unittest discover -s .github/scripts -p 'test_release_watch.py' -v
+        run: |
+          python3 -m unittest discover -s .github/scripts -p 'test_release_watch.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_*prepare*.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_notify_preparation.py' -v
 
       - name: Check authenticated upstream API access on a feature branch
         if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/codex/no-stories'
@@ -75,7 +78,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            Telegram/build
       - name: Check official sources or send the requested test
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -84,4 +89,13 @@ jobs:
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           PUSHOVER_DEVICE: ${{ vars.PUSHOVER_DEVICE }}
           MONITOR_MODE: ${{ inputs.mode || 'check' }}
-        run: python3 .github/scripts/release_watch.py --mode "$MONITOR_MODE"
+        run: python3 .github/scripts/release_watch.py --mode "$MONITOR_MODE" --preparation-manifest preparation-manifest.json --fork-version-file Telegram/build/version
+
+      - name: Retain verified-source preparation manifest independently of notifications
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: preparation-manifest-${{ github.run_attempt }}
+          path: preparation-manifest.json
+          if-no-files-found: ignore
+          retention-days: 7

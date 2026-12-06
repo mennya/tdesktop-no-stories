@@ -11,12 +11,17 @@ on:
         options: [production, verification]
         default: production
         required: true
+      verification_packages:
+        description: Build isolated test-credential candidate packages and startup evidence
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: no-stories-windows-${{ github.ref }}
+  group: no-stories-windows-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.verification_packages && 'packages' || 'checks' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/codex/no-stories' }}
 
 env:
@@ -65,7 +70,8 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  regression-models:
+  production-models:
+    if: github.ref == 'refs/heads/codex/no-stories'
     needs: pipeline
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -82,7 +88,7 @@ jobs:
           curl --fail --show-error --location --retry 2 --max-time 60 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$tools/actionlint.tar.gz"
           printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$tools/actionlint.tar.gz" | sha256sum --check
           tar --extract --gzip --file "$tools/actionlint.tar.gz" --directory "$tools" actionlint
-          "$tools/actionlint" -color .github/workflows/no-stories-windows.yml .github/workflows/release-watch.yml
+          "$tools/actionlint" -color .github/workflows/no-stories-windows.yml .github/workflows/release-watch.yml .github/workflows/prepare-fork-update.yml .github/workflows/no-stories-candidate.yml .github/workflows/prepare-codex-agent.yml
 
       - name: Validate the checked-in Watch configuration
         run: python3 -c "import sys; sys.path.insert(0, '.github/scripts'); import release_watch; release_watch.load_config('.github/release-watch-config.json')"
@@ -104,6 +110,10 @@ jobs:
         run: |
           python3 -m unittest discover -s Telegram/build/no-stories -p 'test_ci*.py' -v
           python3 -m unittest discover -s .github/scripts -p 'test_release_watch.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_*prepare*.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_notify_preparation.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_verification_startup.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_candidate_isolation.py' -v
 
       - name: Check extracted production behavior and object selection
         if: needs.pipeline.outputs.windows_required == 'true'
@@ -116,10 +126,35 @@ jobs:
           python3 Telegram/build/no-stories/test_strict_mute_notifications.py
           python3 Telegram/build/no-stories/test_build.py --integration required
 
+  candidate-checks:
+    if: github.ref != 'refs/heads/codex/no-stories'
+    needs: pipeline
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/no-stories-candidate.yml
+    with:
+      source_sha: ${{ github.sha }}
+      base_sha: ${{ needs.pipeline.outputs.base_commit }}
+      windows_required: ${{ needs.pipeline.outputs.windows_required == 'true' }}
+      verification_packages: ${{ github.event_name == 'workflow_dispatch' && inputs.verification_packages == true }}
+    # No secrets map and no inherit: native candidate code receives no production credentials.
+
+  regression-models:
+    if: always()
+    needs: [pipeline, production-models, candidate-checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require actual regression results from the selected execution boundary
+        env:
+          RESULT: ${{ github.ref == 'refs/heads/codex/no-stories' && needs.production-models.result || needs.candidate-checks.outputs.regression_result }}
+        run: test "$RESULT" = success
+
   windows:
-    name: Windows ${{ needs.pipeline.outputs.pipeline == 'production' && 'production' || 'compiler' }}
-    if: needs.pipeline.outputs.windows_required == 'true'
-    needs: [pipeline, regression-models]
+    name: Windows production
+    if: github.ref == 'refs/heads/codex/no-stories' && needs.pipeline.outputs.windows_required == 'true'
+    needs: [pipeline, production-models]
     runs-on: windows-2022
     timeout-minutes: 360
     defaults:
@@ -142,8 +177,10 @@ jobs:
 
       - name: Validate API configuration for this pipeline
         env:
-          TDESKTOP_API_ID: ${{ github.ref == 'refs/heads/codex/no-stories' && secrets.TDESKTOP_API_ID || '' }}
-          TDESKTOP_API_HASH: ${{ github.ref == 'refs/heads/codex/no-stories' && secrets.TDESKTOP_API_HASH || '' }}
+          PIPELINE: production
+          BUILD_KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.build_kind || 'production' }}
+          TDESKTOP_API_ID: ${{ (github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')) && secrets.TDESKTOP_API_ID || '' }}
+          TDESKTOP_API_HASH: ${{ (github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')) && secrets.TDESKTOP_API_HASH || '' }}
         run: python TBuild/tdesktop/Telegram/build/no-stories/configure.py --validate-only
 
       - name: Initialize MSVC x64
@@ -238,8 +275,10 @@ jobs:
 
       - name: Configure fork with its signed update channel
         env:
-          TDESKTOP_API_ID: ${{ github.ref == 'refs/heads/codex/no-stories' && secrets.TDESKTOP_API_ID || '' }}
-          TDESKTOP_API_HASH: ${{ github.ref == 'refs/heads/codex/no-stories' && secrets.TDESKTOP_API_HASH || '' }}
+          PIPELINE: production
+          BUILD_KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.build_kind || 'production' }}
+          TDESKTOP_API_ID: ${{ (github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')) && secrets.TDESKTOP_API_ID || '' }}
+          TDESKTOP_API_HASH: ${{ (github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')) && secrets.TDESKTOP_API_HASH || '' }}
         run: python TBuild/tdesktop/Telegram/build/no-stories/configure.py
 
       - name: Build focused shipping updater tests
@@ -267,25 +306,27 @@ jobs:
           python TBuild/tdesktop/Telegram/build/no-stories/build.py --target fork-update-objects --max-failures 8
           if ($LASTEXITCODE -ne 0) { throw 'Fork updater application boundaries did not compile.' }
 
-      - name: Compile changed Windows inputs with bounded multi-error diagnostics
-        if: env.PIPELINE == 'validation'
-        env:
-          VALIDATION_BASE: ${{ needs.pipeline.outputs.base_commit }}
-        run: python TBuild/tdesktop/Telegram/build/no-stories/build.py --target changed-objects --base-commit $env:VALIDATION_BASE --max-failures 8
-
       - name: Build Windows x64 Release
-        if: env.PIPELINE == 'production'
+        if: github.ref == 'refs/heads/codex/no-stories'
+        env:
+          PIPELINE: production
+          BUILD_KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.build_kind || 'production' }}
         run: python TBuild/tdesktop/Telegram/build/no-stories/build.py
 
       - name: Package isolated portable and installer
-        if: env.PIPELINE == 'production'
+        if: github.ref == 'refs/heads/codex/no-stories'
+        env:
+          PIPELINE: production
+          BUILD_KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.build_kind || 'production' }}
         run: python TBuild/tdesktop/Telegram/build/no-stories/package.py --output artifacts
 
       - name: Build and package successor for update acceptance
-        if: env.PIPELINE == 'production' && env.BUILD_KIND == 'production'
+        if: github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')
         env:
-          TDESKTOP_API_ID: ${{ secrets.TDESKTOP_API_ID }}
-          TDESKTOP_API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+          PIPELINE: production
+          BUILD_KIND: ${{ github.event_name == 'workflow_dispatch' && inputs.build_kind || 'production' }}
+          TDESKTOP_API_ID: ${{ (github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')) && secrets.TDESKTOP_API_ID || '' }}
+          TDESKTOP_API_HASH: ${{ (github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')) && secrets.TDESKTOP_API_HASH || '' }}
         run: |
           $env:FORK_BUILD_COUNTER = python -c "import sys; sys.path.insert(0,'TBuild/tdesktop/Telegram/build/no-stories'); from fork_update_tools import counter_from_env; print(counter_from_env()+1)"
           if ($LASTEXITCODE -ne 0) { throw 'Could not select successor build counter.' }
@@ -297,7 +338,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Successor packaging failed.' }
 
       - name: Upload native verifier
-        if: env.PIPELINE == 'production' && env.BUILD_KIND == 'production'
+        if: github.ref == 'refs/heads/codex/no-stories' && (github.event_name != 'workflow_dispatch' || inputs.build_kind == 'production')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: fork-update-verifier-${{ github.run_number }}
@@ -308,7 +349,7 @@ jobs:
           retention-days: 30
 
       - name: Upload packages and checksums
-        if: env.PIPELINE == 'production'
+        if: github.ref == 'refs/heads/codex/no-stories'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: no-stories-windows-x64-${{ env.BUILD_KIND }}-${{ github.run_number }}
@@ -320,7 +361,7 @@ jobs:
   admission:
     name: Windows validation
     if: always()
-    needs: [pipeline, regression-models, windows]
+    needs: [pipeline, regression-models, windows, candidate-checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -340,5 +381,5 @@ jobs:
           CHANGED_PATHS: ${{ needs.pipeline.outputs.changed_paths }}
           PIPELINE_RESULT: ${{ needs.pipeline.result }}
           REGRESSION_RESULT: ${{ needs.regression-models.result }}
-          WINDOWS_RESULT: ${{ needs.windows.result }}
+          WINDOWS_RESULT: ${{ github.ref == 'refs/heads/codex/no-stories' && needs.windows.result || needs.candidate-checks.outputs.windows_result }}
         run: python3 Telegram/build/no-stories/ci.py gate

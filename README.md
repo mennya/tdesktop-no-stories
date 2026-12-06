@@ -87,7 +87,10 @@ update notices through Pushover. GitHub release and security-advisory requests
 use the workflow's automatic token, avoiding shared-IP anonymous API limits; no
 personal GitHub token is needed. Equivalent stable labels such as `7.4` and
 `7.4.0` are matched without changing notification identities. See
-[monitor setup and recovery](docs/release-watch.md).
+[monitor setup and recovery](docs/release-watch.md). Important stable releases
+can also enter [automatic candidate preparation and verification](docs/automatic-preparation.md),
+with a 48-hour ordinary-release cooldown. Publication requires an explicit owner
+confirmation; successful verification does not publish or install a release.
 
 See [build, packaging and verification instructions](docs/building-no-stories.md).
 The feature list describes the intended behavior; a compiler pass alone does not

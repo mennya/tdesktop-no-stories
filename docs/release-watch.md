@@ -32,8 +32,12 @@ version is affected. No published advisory does not prove the absence of flaws.
 Pushover receives concise Russian notices for security/privacy fixes, data loss,
 serious Windows crashes, login/compatibility issues and substantial ordinary
 messaging/calling changes. Cosmetic, Stories-only and unspecified minor fixes
-stay quiet. The monitor does not build, install, update the installed baseline,
-operate a VM, or change client settings.
+stay quiet. The monitor persists eligible source decisions in a separate
+preparation ledger and uploads a manifest bound to that exact run attempt.
+When enabled, [automatic preparation](automatic-preparation.md) consumes this
+manifest in a separate workflow, prepares a candidate and requests verification.
+Publication remains owner-confirmed. The installed baseline changes only after
+the owner confirms installation.
 
 ## Credentials and state
 
