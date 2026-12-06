@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
+import update_prepare as prep
+
 
 GITHUB = "https://api.github.com"
 UPSTREAM = "telegramdesktop/tdesktop"
@@ -284,7 +286,8 @@ def collect(http, config):
             baseline_date = release.get("published_at")
         candidates.append({"id": "release:" + tag, "tag": tag,
                            "url": public_url(release.get("html_url"), "https://github.com/telegramdesktop/tdesktop/releases/tag/"),
-                           "text": json.dumps(source, ensure_ascii=False), "kind": "release", "complete": notes is not None})
+                           "text": json.dumps(source, ensure_ascii=False), "kind": "release", "complete": notes is not None,
+                           "published_at": release.get("published_at")})
     if not isinstance(baseline_date, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT.*Z", baseline_date):
         raise WatchError("BASELINE_DATE_INVALID")
     try:
@@ -405,14 +408,110 @@ def security_result(item):
     return {"important": True, "category": "security", "summary_ru": summary, "reason_ru": "Сигнал безопасности не фильтруется моделью."}
 
 
-def check(http, store, state, config):
+def preparation_settings(fork_tag, base_sha, manifest_path):
+    """Validate trusted workflow inputs before any classification or delivery."""
+    if (not isinstance(fork_tag, str) or version(fork_tag) is None
+            or not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+            or not isinstance(manifest_path, (str, Path)) or not str(manifest_path)):
+        raise WatchError("PREPARATION_INPUT_INVALID")
+    return {"fork_tag": fork_tag, "base_sha": base_sha, "manifest_path": str(manifest_path)}
+
+
+def fork_tag_from_version_file(path):
+    """Read the source version, independently of the owner's installed baseline."""
+    try:
+        values = {}
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            if len(fields) != 2 or fields[0] in values:
+                raise ValueError()
+            values[fields[0]] = fields[1]
+        source_version = values["AppVersionStrSmall"]
+        parsed = version(source_version)
+        if (parsed is None or values["BetaChannel"] != "0" or values["AlphaVersion"] != "0"
+                or int(values["AppVersion"]) != parsed[0] * 1_000_000 + parsed[1] * 1_000 + parsed[2]):
+            raise ValueError()
+        return "v" + source_version.removeprefix("v")
+    except (OSError, UnicodeError, KeyError, TypeError, ValueError):
+        raise WatchError("PREPARATION_FORK_VERSION_INVALID") from None
+
+
+def preparation_observation(state, item, result, preparation, checked_at):
+    if item["kind"] != "release" or version(item["tag"]) <= version(preparation["fork_tag"]):
+        return
+    try:
+        state["preparations"] = prep.record_observation(
+            state.get("preparations", prep.empty_queue()), item, result,
+            published_at=item.get("published_at"), security=is_security(item), observed_at=checked_at)
+    except (ValueError, KeyError, TypeError):
+        raise WatchError("PREPARATION_SOURCE_OR_STATE_INVALID") from None
+
+
+def preparation_publication_time(value):
+    try:
+        return prep.normalize_timestamp(value)
+    except (ValueError, TypeError):
+        raise WatchError("PREPARATION_SOURCE_INVALID") from None
+
+
+def preparation_manifest(state, items, preparation, checked_at):
+    """Only expose decisions that still match this check's complete official sources."""
+    try:
+        current = {
+            (item["id"], digest({"text": item["text"], "url": item["url"]}), preparation_publication_time(item.get("published_at")))
+            for item in items if item["kind"] == "release" and item.get("complete", True)
+        }
+        eligible = prep.eligible_observations(
+            state.get("preparations", prep.empty_queue()), fork_tag=preparation["fork_tag"], now=checked_at)
+        observations = [item for item in eligible
+                        if (item["id"], item["fingerprint"], item["published_at"]) in current][:1]
+    except (ValueError, KeyError, TypeError):
+        raise WatchError("PREPARATION_STATE_INVALID") from None
+    return {"schema": 1, "kind": "telegram-fork-preparation", "repository": repository(),
+            "base_sha": preparation["base_sha"], "fork_tag": preparation["fork_tag"],
+            "generated_at": checked_at, "source_status": "ok", "observations": observations}
+
+
+def write_preparation_manifest(state, items, preparation, checked_at):
+    manifest = preparation_manifest(state, items, preparation, checked_at)
+    encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True) + "\n"
+    if len(encoded.encode("utf-8")) > 16_000:
+        raise WatchError("PREPARATION_MANIFEST_CAPACITY")
+    path = Path(preparation["manifest_path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(encoded, encoding="utf-8")
+    return len(manifest["observations"])
+
+
+def check(http, store, state, config, preparation=None):
+    checked_at = now()
+    if preparation is not None:
+        preparation = preparation_settings(**preparation)
+        # A previous invocation's file must never survive a failed source check.
+        Path(preparation["manifest_path"]).unlink(missing_ok=True)
+        try:
+            prep.validate_queue(state.get("preparations", prep.empty_queue()))
+        except (ValueError, TypeError, KeyError):
+            raise WatchError("PREPARATION_STATE_INVALID") from None
     items = collect(http, config)
     counts = {"sources": len(items), "changed": 0, "model_calls": 0, "notifications": 0, "deferred": 0}
     source_errors = getattr(items, "errors", [])
     first_error = source_errors[0] if source_errors else None
     for item in items:
         fingerprint = digest({"text": item["text"], "url": item["url"]})
-        if state["reviewed"].get(item["id"]) == fingerprint:
+        reviewed = state["reviewed"].get(item["id"]) == fingerprint
+        observation = None
+        if preparation is not None and item["kind"] == "release" and version(item["tag"]) > version(preparation["fork_tag"]):
+            observation = state.get("preparations", prep.empty_queue())["observations"].get(item["id"] + ":" + fingerprint)
+            # Upgrade an existing Watch ledger once: its old reviewed entries
+            # contain no classification and cannot safely imply preparation.
+            reviewed = reviewed and observation is not None
+        if reviewed:
+            if observation is not None and observation["published_at"] != preparation_publication_time(item.get("published_at")):
+                preparation_observation(state, item, observation, preparation, checked_at)
+                store.save(state)
             continue
         counts["changed"] += 1
         forced = is_security(item)
@@ -422,6 +521,11 @@ def check(http, store, state, config):
             continue
         elif item["kind"] == "release" and version(item["tag"]) == version(config["installed_tag"]) and item["id"] not in state["reviewed"]:
             result = {"important": False}
+        elif observation is not None:
+            # Notification failure leaves reviewed unchanged. Reuse the saved
+            # classification rather than spending another model call each day.
+            result = {field: observation[field] for field in
+                      ("important", "category", "summary_ru", "reason_ru")}
         elif counts["model_calls"] >= config["max_model_calls"]:
             counts["deferred"] += 1
             continue
@@ -432,15 +536,31 @@ def check(http, store, state, config):
             except WatchError as error:
                 first_error = first_error or error
                 continue
+        if preparation is not None:
+            try:
+                preparation_observation(state, item, result, preparation, checked_at)
+                # Persist the preparation decision before notification side
+                # effects; an unknown Pushover outcome must not lose it.
+                store.save(state)
+            except WatchError as error:
+                first_error = first_error or error
         if result["important"]:
             if counts["notifications"] >= 6:
                 counts["deferred"] += 1
                 continue
             key = item["id"] + ":" + fingerprint
+            update_notice = ("\nПодготовка подходящих новых версий автоматизирована; публикация — после подтверждения владельца."
+                             if preparation is not None else
+                             "\nОбновление нашей сборки — отдельная ручная пересборка; автоматически ничего не устанавливается.")
             message = (f"Telegram Desktop: {item['tag']}\nНаша сборка: {config['installed_tag']}\n"
                        + result["summary_ru"] + "\n" + result["reason_ru"]
-                       + "\nОбновление нашей сборки — отдельная ручная пересборка; автоматически ничего не устанавливается.")
+                       + update_notice)
             try:
+                if preparation is not None:
+                    # A known configuration error happens before delivery
+                    # intent, so it cannot leave a misleading sending entry.
+                    required("PUSHOVER_APP_TOKEN")
+                    required("PUSHOVER_USER_KEY")
                 counts["notifications"] += int(deliver(http, store, state, key, "Telegram: важное обновление", message, item["url"]))
             except WatchError as error:
                 first_error = first_error or error
@@ -448,7 +568,9 @@ def check(http, store, state, config):
         if item.get("complete", True):
             state["reviewed"][item["id"]] = fingerprint
         store.save(state)
-    state["last_check_at"] = now()
+    if preparation is not None and not source_errors:
+        counts["preparations_ready"] = write_preparation_manifest(state, items, preparation, checked_at)
+    state["last_check_at"] = checked_at
     state["last_counts"] = counts
     state["last_status"] = "failed" if first_error else "backlog" if counts["deferred"] else "ok"
     if not first_error:
@@ -504,19 +626,27 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("check", "test"), default="check")
     parser.add_argument("--config", default=".github/release-watch-config.json")
+    parser.add_argument("--preparation-manifest", help="Write a bounded candidate-preparation manifest after source verification")
+    parser.add_argument("--fork-version-file", default="Telegram/build/version")
     args = parser.parse_args()
     http = Http()
     store = state = None
     try:
         config = load_config(args.config)
-        for name in ("OPENAI_API_KEY", "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY", "GITHUB_REPOSITORY"):
+        names = (("GITHUB_REPOSITORY",) if args.preparation_manifest and args.mode == "check" else
+                 ("OPENAI_API_KEY", "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY", "GITHUB_REPOSITORY"))
+        for name in names:
             required(name)
         if args.mode == "test":
             result = test_connection(http, config)
         else:
             store = Store(http, config)
             state = store.load()
-            result = check(http, store, state, config)
+            preparation = None
+            if args.preparation_manifest:
+                preparation = preparation_settings(fork_tag_from_version_file(args.fork_version_file),
+                                                   required("GITHUB_SHA"), args.preparation_manifest)
+            result = check(http, store, state, config, preparation=preparation)
         text = "Telegram release watch: " + json.dumps(result, sort_keys=True)
         print(text)
         if os.environ.get("GITHUB_STEP_SUMMARY"):

@@ -1,0 +1,159 @@
+name: Fork update Codex worker
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: true
+      base_sha:
+        type: string
+        required: true
+      artifact_attempt:
+        type: string
+        required: true
+    secrets:
+      OPENAI_API_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  port:
+    name: Codex port
+    if: inputs.mode == 'prepare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the worker's immutable caller binding
+        env:
+          WORKER_BASE: ${{ inputs.base_sha }}
+          ARTIFACT_ATTEMPT: ${{ inputs.artifact_attempt }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          if (os.environ['GITHUB_REPOSITORY'] != 'mennya/tdesktop-no-stories'
+              or os.environ['GITHUB_REF'] != 'refs/heads/codex/no-stories'
+              or not re.fullmatch(r'[0-9a-f]{40}', os.environ['WORKER_BASE'])
+              or os.environ['WORKER_BASE'] != os.environ['GITHUB_SHA']
+              or not re.fullmatch(r'[1-9][0-9]{0,3}', os.environ['ARTIFACT_ATTEMPT'])
+              or os.environ['ARTIFACT_ATTEMPT'] != os.environ['GITHUB_RUN_ATTEMPT']):
+              raise SystemExit('UNTRUSTED_OR_REPLAYED_CODEX_WORKER')
+          PY
+
+      - name: Checkout exact candidate base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: candidate
+
+      - name: Checkout the trusted controller separately
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.base_sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+          path: trusted
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: preparation-request-${{ inputs.artifact_attempt }}
+          path: request
+
+      - name: Start the pinned upstream merge and preserve controls
+        run: python3 trusted/.github/scripts/prepare_candidate.py start --request request/request.json --repo candidate
+
+      - name: Port personal features in an isolated Linux job
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: '0.174.0'
+          working-directory: candidate
+          prompt-file: trusted/.github/prompts/prepare-update.md
+          permission-profile: ':workspace'
+          safety-strategy: drop-sudo
+          allow-bots: true
+          effort: medium
+
+      - name: Retain the untrusted worktree delta for independent validation
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: agent-worktree-delta-${{ inputs.artifact_attempt }}
+          path: candidate/.auto-preparation-output/delta.zip
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+  probe:
+    name: Access probe
+    if: inputs.mode == 'probe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the worker's immutable caller binding
+        env:
+          WORKER_BASE: ${{ inputs.base_sha }}
+          ARTIFACT_ATTEMPT: ${{ inputs.artifact_attempt }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          if (os.environ['GITHUB_REPOSITORY'] != 'mennya/tdesktop-no-stories'
+              or os.environ['GITHUB_REF'] != 'refs/heads/codex/no-stories'
+              or not re.fullmatch(r'[0-9a-f]{40}', os.environ['WORKER_BASE'])
+              or os.environ['WORKER_BASE'] != os.environ['GITHUB_SHA']
+              or not re.fullmatch(r'[1-9][0-9]{0,3}', os.environ['ARTIFACT_ATTEMPT'])
+              or os.environ['ARTIFACT_ATTEMPT'] != os.environ['GITHUB_RUN_ATTEMPT']):
+              raise SystemExit('UNTRUSTED_OR_REPLAYED_CODEX_WORKER')
+          PY
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.base_sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Check Codex access and workspace tool execution
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: '0.174.0'
+          permission-profile: ':workspace'
+          safety-strategy: drop-sudo
+          effort: low
+          prompt: |
+            This is a permission smoke test in an ephemeral CI checkout, not a
+            feature port or an ai-tdesktop queue task. Use a shell tool to run
+            exactly this Python standard-library probe:
+
+            python3 - <<'PY'
+            import hashlib, json, subprocess
+            from pathlib import Path
+            head = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], text=True).strip()
+            index = Path(subprocess.check_output(['git', 'rev-parse', '--git-path', 'index'], text=True).strip()).resolve()
+            before = hashlib.sha256(index.read_bytes()).hexdigest()
+            subprocess.run(['git', '--no-optional-locks', 'status', '--porcelain', '--untracked-files=no'], check=True, stdout=subprocess.DEVNULL)
+            unchanged = hashlib.sha256(index.read_bytes()).hexdigest() == before
+            assert unchanged
+            output = Path('.auto-preparation-probe/probe.json')
+            output.parent.mkdir(exist_ok=True)
+            output.write_text(json.dumps({'schema': 1, 'status': 'ok', 'head_sha': head, 'git_index_unchanged': unchanged}) + '\n', encoding='utf-8')
+            PY
+
+            Do not modify source files, stage, commit, push, install software,
+            access credentials or run other project tasks. After the shell
+            probe succeeds, return exactly CODEX_PREPARATION_ACCESS_OK.
+
+      - name: Retain the sandbox probe for independent inspection
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: codex-permission-probe-${{ github.run_attempt }}
+          path: .auto-preparation-probe/probe.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

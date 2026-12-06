@@ -1,0 +1,364 @@
+name: Prepare fork update
+
+on:
+  workflow_run:
+    workflows: [Telegram Release Watch, No Stories Windows x64]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Inspect pending work, prepare a verification candidate, or probe Codex access
+        type: choice
+        options: [plan, prepare, probe]
+        default: plan
+        required: true
+      watch_run:
+        description: Exact Release Watch run ID (empty selects latest completed current-base check)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegram-fork-auto-preparation
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'mennya/tdesktop-no-stories' &&
+      github.ref == 'refs/heads/codex/no-stories' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode != 'probe') ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.name == 'Telegram Release Watch' &&
+        github.event.workflow_run.head_repository.full_name == 'mennya/tdesktop-no-stories' &&
+        github.event.workflow_run.head_branch == 'codex/no-stories' &&
+        (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch') &&
+        (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') &&
+        vars.TELEGRAM_AUTO_PREPARE_ENABLED == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      artifact_attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Checkout trusted release controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: codex/no-stories
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read an exact trusted Watch manifest
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_RUN: ${{ inputs.watch_run }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess
+          repo = 'mennya/tdesktop-no-stories'
+          def api(path):
+              return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + repo + '/' + path], text=True, timeout=60))
+          base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          if base != os.environ['GITHUB_SHA']:
+              raise SystemExit('PREPARATION_CONTROL_BASE_MOVED')
+          expected = api('actions/workflows/release-watch.yml')
+          if os.environ['GITHUB_EVENT_NAME'] == 'workflow_run':
+              selected = api('actions/runs/' + str(int(event['workflow_run']['id'])))
+          elif os.environ.get('REQUESTED_RUN'):
+              run_id = os.environ['REQUESTED_RUN']
+              if not re.fullmatch(r'[1-9][0-9]{0,17}', run_id):
+                  raise SystemExit('INVALID_WATCH_RUN')
+              selected = api('actions/runs/' + run_id)
+          else:
+              runs = api('actions/workflows/release-watch.yml/runs?status=completed&head_sha=' + base + '&per_page=30')['workflow_runs']
+              selected = next((r for r in runs if r['event'] in ('schedule', 'workflow_dispatch')), None)
+              if selected is None:
+                  raise SystemExit('NO_CURRENT_BASE_WATCH_RUN')
+          if not (selected['workflow_id'] == expected['id'] and
+                  selected['head_repository']['full_name'] == repo and
+                  selected['head_branch'] == 'codex/no-stories' and
+                  selected['head_sha'] == base and selected['status'] == 'completed' and
+                  selected['event'] in ('schedule', 'workflow_dispatch') and
+                  selected['conclusion'] in ('success', 'failure') and
+                  type(selected.get('run_attempt')) is int and 1 <= selected['run_attempt'] <= 9999):
+              raise SystemExit('UNTRUSTED_OR_STALE_WATCH_RUN')
+          artifact_name = 'preparation-manifest-' + str(selected['run_attempt'])
+          artifacts = api('actions/runs/' + str(selected['id']) + '/artifacts?per_page=100')
+          found = [a for a in artifacts['artifacts'] if a['name'] == artifact_name and not a['expired']]
+          if len(found) > 1 or artifacts['total_count'] > 100:
+              raise SystemExit('AMBIGUOUS_WATCH_MANIFEST')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('available=' + str(bool(found)).lower() + '\n')
+          if not found:
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+                  output.write('This exact Watch attempt has no verified-source preparation manifest; no candidate is started.\n')
+              raise SystemExit(0)
+          pathlib.Path('watch-manifest').mkdir()
+          subprocess.run(['gh', 'run', 'download', str(selected['id']), '--repo', repo,
+                          '--name', artifact_name, '--dir', 'watch-manifest'],
+                         check=True, timeout=60, stdout=subprocess.DEVNULL)
+          PY
+
+      - name: Resolve one eligible official release
+        id: plan
+        if: steps.source.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/prepare_candidate.py plan --manifest watch-manifest/preparation-manifest.json --output request
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+          path = pathlib.Path('request/request.json')
+          ready = path.is_file()
+          base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          if ready and json.loads(path.read_text())['base_sha'] != base:
+              raise SystemExit('STALE_PREPARATION_BASE')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('ready=' + str(ready).lower() + '\nbase_sha=' + base + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+              output.write('Eligible verification candidate: ' + str(ready).lower() + '. Publication requires owner confirmation.\n')
+          PY
+
+      - name: Retain the trusted request
+        if: steps.plan.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: preparation-request-${{ github.run_attempt }}
+          path: request/request.json
+          if-no-files-found: error
+          retention-days: 30
+
+  claim:
+    needs: plan
+    if: >-
+      needs.plan.outputs.ready == 'true' &&
+      (github.event_name == 'workflow_run' || inputs.mode == 'prepare')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      claimed: ${{ steps.claim.outputs.claimed }}
+      claim_run_id: ${{ steps.claim.outputs.claim_run_id }}
+      claim_run_attempt: ${{ steps.claim.outputs.claim_run_attempt }}
+    steps:
+      - name: Checkout trusted claim controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: preparation-request-${{ needs.plan.outputs.artifact_attempt }}
+          path: request
+
+      - name: Claim one durable attempt before any model call
+        id: claim
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/prepare_attempts.py claim --request request/request.json --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --output claim/receipt.json
+
+      - name: Retain the claim receipt even if its write outcome is unknown
+        if: always() && hashFiles('claim/receipt.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: preparation-attempt-receipt-${{ github.run_attempt }}
+          path: claim/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+
+  agent:
+    needs: [plan, claim]
+    if: >-
+      needs.plan.outputs.ready == 'true' && needs.claim.outputs.claimed == 'true' &&
+      needs.claim.outputs.claim_run_id == github.run_id &&
+      needs.claim.outputs.claim_run_attempt == github.run_attempt
+    permissions:
+      contents: read
+    uses: ./.github/workflows/prepare-codex-agent.yml
+    with:
+      mode: prepare
+      base_sha: ${{ needs.plan.outputs.base_sha }}
+      artifact_attempt: ${{ needs.plan.outputs.artifact_attempt }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  finalize:
+    needs: [plan, agent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout fresh controls without agent or API-key state
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: trusted
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: preparation-request-${{ needs.plan.outputs.artifact_attempt }}
+          path: request
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: agent-worktree-delta-${{ needs.plan.outputs.artifact_attempt }}
+          path: agent-output
+
+      - name: Validate the delta and construct a canonical source patch
+        run: python3 trusted/.github/scripts/prepare_candidate.py finalize --request request/request.json --delta agent-output/delta.zip --repo trusted --output candidate-output
+
+      - name: Retain checked source output for the separate recorder
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-source-output-${{ needs.plan.outputs.artifact_attempt }}
+          overwrite: true
+          path: |
+            candidate-output/candidate.patch
+            candidate-output/report.json
+          if-no-files-found: error
+          retention-days: 30
+
+  record:
+    needs: [plan, finalize]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout a fresh trusted base without agent state
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: trusted
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: preparation-request-${{ needs.plan.outputs.artifact_attempt }}
+          path: request
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: candidate-source-output-${{ needs.plan.outputs.artifact_attempt }}
+          path: candidate-output
+
+      - name: Validate the patch, record only a candidate, and request diagnostics
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 trusted/.github/scripts/prepare_candidate.py record --request request/request.json --patch candidate-output/candidate.patch --report candidate-output/report.json --repo trusted --output recorded
+
+      - name: Retain the candidate receipt
+        if: always() && hashFiles('recorded/result.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-receipt-${{ github.run_attempt }}
+          path: recorded/result.json
+          if-no-files-found: error
+          retention-days: 90
+
+  diagnostics-report:
+    if: >-
+      github.repository == 'mennya/tdesktop-no-stories' &&
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name == 'No Stories Windows x64' &&
+      github.event.workflow_run.head_repository.full_name == 'mennya/tdesktop-no-stories' &&
+      startsWith(github.event.workflow_run.head_branch, 'codex/candidate/auto-') &&
+      github.event.workflow_run.event == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout trusted notification controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Report diagnostic result without release authority
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          run = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['workflow_run']
+          if not re.fullmatch(r'[0-9a-f]{40}', run['head_sha']):
+              raise SystemExit('INVALID_CANDIDATE_SHA')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+              output.write('Candidate diagnostic conclusion: ' + str(run['conclusion']) + '\n\n')
+              output.write('Source: `' + run['head_sha'] + '`\n\n')
+              output.write('[Windows verification run](https://github.com/mennya/tdesktop-no-stories/actions/runs/' + str(int(run['id'])) + ')\n\n')
+              output.write('This diagnostic run is not push admission or logged-in GUI acceptance. Publication requires explicit owner confirmation.\n')
+          PY
+
+      - name: Notify the owner using exact run and step evidence
+        if: contains(fromJSON('["success","failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+          PUSHOVER_DEVICE: ${{ vars.PUSHOVER_DEVICE }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: python3 .github/scripts/notify_preparation.py --kind diagnostic --run-id "$SOURCE_RUN_ID" --run-attempt "$SOURCE_RUN_ATTEMPT" --head-sha "$SOURCE_HEAD_SHA" --conclusion "$SOURCE_CONCLUSION"
+
+  blocked-notice:
+    needs: [plan, claim, agent, finalize, record]
+    if: >-
+      always() && github.repository == 'mennya/tdesktop-no-stories' &&
+      (needs.plan.result == 'failure' || needs.claim.result == 'failure' || needs.agent.result == 'failure' ||
+       needs.finalize.result == 'failure' || needs.record.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout trusted notification controls
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Report one preparation failure through the existing notification ledger
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+          PUSHOVER_DEVICE: ${{ vars.PUSHOVER_DEVICE }}
+        run: python3 .github/scripts/notify_preparation.py --kind preparation_blocked --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --head-sha "$GITHUB_SHA" --conclusion failure
+
+  codex-probe:
+    if: >-
+      github.repository == 'mennya/tdesktop-no-stories' &&
+      github.ref == 'refs/heads/codex/no-stories' &&
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'probe'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/prepare-codex-agent.yml
+    with:
+      mode: probe
+      base_sha: ${{ github.sha }}
+      artifact_attempt: ${{ github.run_attempt }}
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}

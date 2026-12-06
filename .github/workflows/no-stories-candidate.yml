@@ -1,0 +1,405 @@
+name: No Stories candidate checks
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact candidate SHA bound to the caller
+        type: string
+        required: true
+      base_sha:
+        description: Exact checked release baseline
+        type: string
+        required: true
+      windows_required:
+        description: Whether native Windows validation is required
+        type: boolean
+        required: true
+      verification_packages:
+        description: Build test packages and isolated startup evidence
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      regression_result:
+        description: Candidate source regression result
+        value: ${{ jobs.summary.outputs.regression_result }}
+      windows_result:
+        description: Actual Windows compiler result, including skipped
+        value: ${{ jobs.summary.outputs.windows_result }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PIPELINE: validation
+  BUILD_KIND: verification
+  TDESKTOP_API_ID: ''
+  TDESKTOP_API_HASH: ''
+  SDK_VERSION: 10.0.26100.0
+  MSVC_TOOLSET: '14.44'
+  CMAKE_BUILD_PARALLEL_LEVEL: '4'
+
+jobs:
+  regression-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Validate immutable candidate inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          CALLER_SHA: ${{ github.sha }}
+          CALLER_REF: ${{ github.ref }}
+          CALLER_REPOSITORY: ${{ github.repository }}
+        run: python3 -c "import os,re; s=os.environ['SOURCE_SHA']; b=os.environ['BASE_SHA']; assert re.fullmatch('[0-9a-f]{40}', s) and s != '0'*40 and re.fullmatch('[0-9a-f]{40}', b) and b != '0'*40, 'CANDIDATE_COMMIT_INVALID'; assert s == os.environ['CALLER_SHA'] and os.environ['CALLER_REPOSITORY'] == 'mennya/tdesktop-no-stories' and os.environ['CALLER_REF'].startswith(('refs/heads/', 'refs/tags/')) and os.environ['CALLER_REF'] != 'refs/heads/codex/no-stories', 'CANDIDATE_CALLER_MISMATCH'"
+
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Lint workflow syntax with the pinned validator
+        run: |
+          tools="$RUNNER_TEMP/tdesktop-actionlint"
+          mkdir -p "$tools"
+          curl --fail --show-error --location --retry 2 --max-time 60 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$tools/actionlint.tar.gz"
+          printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$tools/actionlint.tar.gz" | sha256sum --check
+          tar --extract --gzip --file "$tools/actionlint.tar.gz" --directory "$tools" actionlint
+          "$tools/actionlint" -color .github/workflows/no-stories-windows.yml .github/workflows/no-stories-candidate.yml .github/workflows/release-watch.yml .github/workflows/prepare-fork-update.yml .github/workflows/prepare-codex-agent.yml
+
+      - name: Validate the checked-in Watch configuration
+        run: python3 -c "import sys; sys.path.insert(0, '.github/scripts'); import release_watch; release_watch.load_config('.github/release-watch-config.json')"
+
+      - name: Install focused verifier test dependencies
+        if: inputs.windows_required
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qt6-base-dev libssl-dev liblzma-dev
+
+      - name: Check signed fork update artifacts and native verifier
+        if: inputs.windows_required
+        run: |
+          python3 Telegram/build/no-stories/test_fork_update_tools.py
+          python3 Telegram/build/no-stories/test_publish_update.py
+          python3 Telegram/build/no-stories/test_fork_update_native.py
+
+      - name: Check admission policy and Watch regressions
+        run: |
+          python3 -m unittest discover -s Telegram/build/no-stories -p 'test_ci*.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_release_watch.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_*prepare*.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_notify_preparation.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_verification_startup.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_candidate_isolation.py' -v
+
+      - name: Check extracted production behavior and object selection
+        if: inputs.windows_required
+        run: |
+          python3 Telegram/build/no-stories/test_changed.py
+          python3 Telegram/build/no-stories/test_personal_userpics.py
+          python3 Telegram/build/no-stories/test_strict_mute_order.py
+          python3 Telegram/build/no-stories/test_strict_mute_unread.py
+          python3 Telegram/build/no-stories/test_strict_mute_calls.py
+          python3 Telegram/build/no-stories/test_strict_mute_notifications.py
+          python3 Telegram/build/no-stories/test_build.py --integration required
+
+  windows:
+    name: Windows compiler
+    if: inputs.windows_required
+    needs: regression-models
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Validate immutable candidate inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          CALLER_SHA: ${{ github.sha }}
+          CALLER_REF: ${{ github.ref }}
+          CALLER_REPOSITORY: ${{ github.repository }}
+        run: python -c "import os,re; s=os.environ['SOURCE_SHA']; b=os.environ['BASE_SHA']; assert re.fullmatch('[0-9a-f]{40}', s) and s != '0'*40 and re.fullmatch('[0-9a-f]{40}', b) and b != '0'*40, 'CANDIDATE_COMMIT_INVALID'; assert s == os.environ['CALLER_SHA'] and os.environ['CALLER_REPOSITORY'] == 'mennya/tdesktop-no-stories' and os.environ['CALLER_REF'].startswith(('refs/heads/', 'refs/tags/')) and os.environ['CALLER_REF'] != 'refs/heads/codex/no-stories', 'CANDIDATE_CALLER_MISMATCH'"
+
+      - name: Create dependency root
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: |
+          $buildRoot = Join-Path $env:USERPROFILE 'TBuild'
+          New-Item -ItemType Directory -Force -Path "$buildRoot\Libraries\win64", "$buildRoot\ThirdParty" | Out-Null
+          New-Item -ItemType Junction -Path "$env:GITHUB_WORKSPACE\TBuild" -Target $buildRoot | Out-Null
+
+      - name: Checkout exact source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: TBuild/tdesktop
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Validate API configuration for this pipeline
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: python TBuild/tdesktop/Telegram/build/no-stories/configure.py --validate-only
+
+      - name: Initialize MSVC x64
+        uses: Eden-CI/msvc-dev-cmd@1bd71f95d6f3d1b2b3395b335cc63bcdc90cf223
+        with:
+          arch: x64
+          vsversion: '2022'
+          sdk: ${{ env.SDK_VERSION }}
+          toolset: ${{ env.MSVC_TOOLSET }}
+
+      - name: Verify matching MSVC and ATL before dependencies
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: ./TBuild/tdesktop/Telegram/build/no-stories/verify-toolchain.ps1
+
+      - name: Configure dependency preparation
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: |
+          git config --global user.name 'Dependency patch builder'
+          git config --global user.email 'builder@localhost'
+          nuget sources Disable -Name 'Microsoft Visual Studio Offline Packages'
+          $sources = nuget sources List -Format Short
+          if (-not ($sources -match 'https://api.nuget.org/v3/index.json')) {
+            nuget sources Add -Name nuget.org -Source 'https://api.nuget.org/v3/index.json'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not configure NuGet.' }
+          }
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free
+          "CACHE_KEY=win-x64-vs2022-$env:MSVC_TOOLSET-$env:SDK_VERSION-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py', 'TBuild/tdesktop/Telegram/build/qt_version.py') }}" >> $env:GITHUB_ENV
+
+      - name: Restore build tools
+        id: tools-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: TBuild/ThirdParty
+          key: tools-${{ env.CACHE_KEY }}
+          restore-keys: tools-win-x64-vs2022-
+
+      - name: Restore Release dependencies
+        id: libraries-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            TBuild/Libraries/win64/*
+            !TBuild/Libraries/win64/cache_keys
+            !TBuild/Libraries/win64/[qQ]t[_-]*
+            TBuild/Libraries/win64/cache_keys/*
+            !TBuild/Libraries/win64/cache_keys/[qQ]t[_-]*
+          key: release-libraries-v2-${{ env.CACHE_KEY }}
+          restore-keys: release-libraries-v2-win-x64-vs2022-
+
+      - name: Restore Qt Release dependencies
+        id: qt-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            TBuild/Libraries/win64/[qQ]t[_-]*
+            TBuild/Libraries/win64/cache_keys/[qQ]t[_-]*
+          key: release-qt-v2-${{ env.CACHE_KEY }}
+          restore-keys: release-qt-v2-win-x64-vs2022-
+
+      - name: Prepare dependencies including Release libraries
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        shell: cmd
+        run: call TBuild\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Remove disposable dependency build products
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: ./TBuild/tdesktop/Telegram/build/no-stories/prune-dependencies.ps1
+
+      - name: Save build tools before compiling application
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: TBuild/ThirdParty
+          key: tools-${{ env.CACHE_KEY }}
+
+      - name: Save Release dependencies before compiling application
+        if: steps.libraries-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            TBuild/Libraries/win64/*
+            !TBuild/Libraries/win64/cache_keys
+            !TBuild/Libraries/win64/[qQ]t[_-]*
+            TBuild/Libraries/win64/cache_keys/*
+            !TBuild/Libraries/win64/cache_keys/[qQ]t[_-]*
+          key: release-libraries-v2-${{ env.CACHE_KEY }}
+
+      - name: Save Qt dependencies before compiling application
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            TBuild/Libraries/win64/[qQ]t[_-]*
+            TBuild/Libraries/win64/cache_keys/[qQ]t[_-]*
+          key: release-qt-v2-${{ env.CACHE_KEY }}
+
+      - name: Configure verification fork with public test credentials
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: python TBuild/tdesktop/Telegram/build/no-stories/configure.py
+
+      - name: Build focused shipping updater tests
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: cmake --build "$env:USERPROFILE/TBuild/tdesktop/out" --config Release --target test_update_verify test_fork_update test_fork_update_install --parallel 4
+
+      - name: Run focused shipping updater tests
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: |
+          & "$env:USERPROFILE/TBuild/tdesktop/out/Release/test_update_verify.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Native update verification tests failed.' }
+          & "$env:USERPROFILE/TBuild/tdesktop/out/Release/test_fork_update.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Fork feed and native extraction tests failed.' }
+          & "$env:USERPROFILE/TBuild/tdesktop/out/Release/test_fork_update_install.exe"
+          if ($LASTEXITCODE -ne 0) { throw 'Transactional Windows update tests failed.' }
+
+      - name: Verify exact Release object build selection
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: python TBuild/tdesktop/Telegram/build/no-stories/test_build.py --integration required
+
+      - name: Verify generated Qt plugin compilation
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: python TBuild/tdesktop/Telegram/build/no-stories/build.py --target external_qt_static_plugins_kimageformats
+
+      - name: Compile shipping helpers and updater application boundaries
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: |
+          cmake --build "$env:USERPROFILE/TBuild/tdesktop/out" --config Release --target Updater Packer --parallel 4 -- -k 8
+          if ($LASTEXITCODE -ne 0) { throw 'Shipping fork update helpers did not compile.' }
+          python TBuild/tdesktop/Telegram/build/no-stories/build.py --target fork-update-objects --max-failures 8
+          if ($LASTEXITCODE -ne 0) { throw 'Fork updater application boundaries did not compile.' }
+
+      - name: Compile changed Windows inputs with bounded multi-error diagnostics
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+          VALIDATION_BASE: ${{ inputs.base_sha }}
+        run: python TBuild/tdesktop/Telegram/build/no-stories/build.py --target changed-objects --base-commit $env:VALIDATION_BASE --max-failures 8
+
+      - name: Build Windows x64 Release
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        if: inputs.verification_packages
+        run: python TBuild/tdesktop/Telegram/build/no-stories/build.py
+
+      - name: Package isolated portable and installer
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        if: inputs.verification_packages
+        run: python TBuild/tdesktop/Telegram/build/no-stories/package.py --output artifacts
+
+      - name: Check candidate package identity and isolated startup
+        if: inputs.verification_packages
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+          EXPECTED_SOURCE: ${{ inputs.source_sha }}
+        run: python TBuild/tdesktop/.github/scripts/check_verification_startup.py --artifacts artifacts --expected-commit $env:EXPECTED_SOURCE --launch
+
+      - name: Retain verification packages and startup evidence
+        if: inputs.verification_packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: no-stories-candidate-verification-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Retain isolated startup evidence
+        if: always() && inputs.verification_packages && hashFiles('artifacts/verification-startup.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: no-stories-candidate-startup-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/verification-startup.json
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  summary:
+    if: always()
+    needs: [regression-models, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      regression_result: ${{ steps.result.outputs.regression_result }}
+      windows_result: ${{ steps.result.outputs.windows_result }}
+    steps:
+      - name: Record actual candidate job results
+        id: result
+        env:
+          REGRESSION_RESULT: ${{ needs.regression-models.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          python3 - <<'PY'
+          import os
+          results = {key.lower(): os.environ[key] for key in ('REGRESSION_RESULT', 'WINDOWS_RESULT')}
+          if any(value not in {'success', 'failure', 'cancelled', 'skipped'} for value in results.values()):
+              raise SystemExit('CANDIDATE_JOB_RESULT_INVALID')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              for key, value in results.items():
+                  output.write(key + '=' + value + '\n')
+          PY
