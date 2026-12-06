@@ -8,17 +8,17 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "dialogs/dialogs_main_list.h"
 
 #include "data/data_changes.h"
-#include "data/data_session.h"
 #include "data/data_chat_filters.h"
-#include "main/main_session.h"
-#include "dialogs/dialogs_row.h"
-#include "data/data_unread_value.h"
 #include "data/data_folder.h"
 #include "data/data_forum.h"
 #include "data/data_peer.h"
-#include "main/main_strict_mute.h"
-#include "history/history_unread_things.h"
+#include "data/data_session.h"
+#include "data/data_unread_value.h"
+#include "dialogs/dialogs_row.h"
 #include "history/history.h"
+#include "history/history_unread_things.h"
+#include "main/main_session.h"
+#include "main/main_strict_mute.h"
 
 namespace Dialogs {
 

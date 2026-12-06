@@ -40,6 +40,7 @@ using std::wstring;
 [[nodiscard]] DWORD FinishUpdateProcess(
 	DWORD processId,
 	ULONGLONG creationTime);
+[[nodiscard]] bool ReplaceSharedFile(const wstring &from, const wstring &to);
 
 struct UpdateRelaunchOptions {
 	bool autostart = false;
