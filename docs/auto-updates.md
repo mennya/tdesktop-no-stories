@@ -39,6 +39,23 @@ The normal manual installer/portable replacement remains the recovery route.
 Executables remain unsigned by Authenticode; update signatures are a separate
 application-level trust mechanism.
 
+## Moving from 7.4.1 to 7.5.1
+
+Published 7.4.1 builds B21011/B27011 reject
+`modules/x64/TelegramWidgetHelper.exe` during unpacking, before the updated
+Updater can run. This transition requires one manual 7.5.1 bootstrap.
+
+Close the fork through its tray icon. Run the fork installer into the existing
+fork directory without uninstalling first. For a portable installation, replace
+all supplied program files, including modules, while retaining the existing
+`TelegramForcePortable` directory and its contents.
+
+The 7.5.1 allowlist admits this helper for subsequent compatible signed updates.
+Later package changes still require compatibility verification.
+
+For this migration, keep the release staged and the public discovery feed
+unchanged until the owner has completed the compatible manual installation.
+
 ## Build and publish
 
 A checked production build creates a bootstrap and an incremental successor from

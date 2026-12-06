@@ -57,11 +57,18 @@ Use this fork's portable ZIP or installer. They keep account data in a separate
 `TelegramForcePortable` directory, independently of an official Telegram install.
 Do not install over the official client or import its session files.
 
-Install the first bootstrap version manually. Later published fork updates are
-available through the client's Update button; ordinary startup and settings
+Install the first bootstrap version manually. Compatible published fork updates
+are available through the client's Update button; ordinary startup and settings
 restarts leave a pending update untouched. Program files are replaced while
 `TelegramForcePortable` and local settings stay in place. Manual installation
 into the same fork directory remains available for recovery.
+
+**Moving from 7.4.1 to 7.5.1 requires one manual bootstrap.** Published builds
+B21011/B27011 reject the new widget helper before the updated Updater can run.
+Close the fork through its tray icon and install into the existing fork directory
+without uninstalling, or replace all portable program files, including modules.
+Preserve the existing `TelegramForcePortable` directory. See
+[the migration instructions](docs/auto-updates.md#moving-from-741-to-751).
 
 Update packages and their discovery feed carry this fork's **Ed25519 signatures**.
 Windows executables and installers remain **unsigned by Authenticode**. Official
