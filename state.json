@@ -1,12 +1,13 @@
 {
   "failures": {},
   "installed_tag": "v7.3.3",
-  "last_check_at": "2026-12-06T16:49:17+00:00",
+  "last_check_at": "2026-12-07T01:57:50+00:00",
   "last_counts": {
     "changed": 0,
     "deferred": 0,
     "model_calls": 0,
     "notifications": 0,
+    "preparations_ready": 0,
     "sources": 11
   },
   "last_status": "ok",
