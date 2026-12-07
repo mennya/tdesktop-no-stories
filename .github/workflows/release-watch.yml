@@ -2,8 +2,8 @@ name: Telegram Release Watch
 
 on:
   schedule:
-    - cron: '0 9 * * *'
-      timezone: Europe/Berlin
+    - cron: '0 3 * * *'
+      timezone: Europe/Amsterdam
   workflow_dispatch:
     inputs:
       mode:

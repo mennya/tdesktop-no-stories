@@ -1,10 +1,20 @@
 # Important Telegram release monitoring
 
 [Telegram Release Watch](https://github.com/mennya/tdesktop-no-stories/actions/workflows/release-watch.yml)
-runs on GitHub-hosted Ubuntu every day at 09:00 Europe/Berlin, including daylight
-saving time changes. The owner's PC and MS-01 do not need to be running.
-GitHub may delay or occasionally drop scheduled jobs; this is a daily advisory
-check, not a guaranteed-time security feed.
+targets a nightly start on GitHub-hosted Ubuntu at **03:00 Europe/Amsterdam**,
+the owner's Netherlands time zone, including daylight saving time changes.
+The owner's PC and MS-01 do not need to be running. GitHub may delay or
+occasionally drop scheduled jobs; this is a daily advisory check, not a
+guaranteed-time security feed.
+
+Scheduled checks start only between 00:00 (inclusive) and 06:00 (exclusive)
+in Europe/Amsterdam. A scheduled job delayed outside that window reports
+`outside_night_window` and exits without source/model calls, notifications,
+state changes or a preparation manifest. It waits for the next scheduled night;
+there is no daytime catch-up. Manual `check` and `test` runs are explicit operator
+overrides. The guard applies to the start of Watch. Candidate preparation
+follows its completion; downstream preparation and builds may start or finish
+later when GitHub queues them. They are not cancelled at 06:00.
 
 ## Sources and decisions
 

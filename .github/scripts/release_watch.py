@@ -15,6 +15,7 @@ import urllib.request
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import update_prepare as prep
 
@@ -606,7 +607,7 @@ def test_connection(http, config):
             raise WatchError("OPENAI_SMOKE_CLASSIFICATION_FAILED")
     url = "https://github.com/" + repository() + "/actions/workflows/release-watch.yml"
     pushover(http, "ТЕСТ: Telegram Release Watch",
-             "Тестовое уведомление: GitHub Actions → GPT-6 Luna → Pushover работает. Проверка важных обновлений Telegram будет выполняться ежедневно в 09:00 по Берлину. Это тест, новая версия не объявляется.", url)
+             "Тестовое уведомление: GitHub Actions → GPT-6 Luna → Pushover работает. Проверка важных обновлений Telegram запланирована ежедневно на 03:00 по времени Нидерландов (Europe/Amsterdam). Это тест, новая версия не объявляется.", url)
     return {"model_calls": 2, "pushover_accepted": True, "release_state_changed": False}
 
 
@@ -622,6 +623,20 @@ def load_config(path):
         raise WatchError("INVALID_CONFIG") from None
 
 
+def scheduled_check_allowed(event_name, at=None):
+    """Keep delayed automatic checks in the owner's Netherlands night window."""
+    if event_name != "schedule":
+        return True
+    current = at if at is not None else datetime.now(timezone.utc)
+    if not isinstance(current, datetime) or current.utcoffset() is None:
+        raise WatchError("NIGHT_CHECK_TIME_INVALID")
+    try:
+        local = current.astimezone(ZoneInfo("Europe/Amsterdam"))
+    except ZoneInfoNotFoundError:
+        raise WatchError("NIGHT_TIMEZONE_UNAVAILABLE") from None
+    return 0 <= local.hour < 6
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("check", "test"), default="check")
@@ -629,24 +644,29 @@ def main():
     parser.add_argument("--preparation-manifest", help="Write a bounded candidate-preparation manifest after source verification")
     parser.add_argument("--fork-version-file", default="Telegram/build/version")
     args = parser.parse_args()
-    http = Http()
+    http = None
     store = state = None
     try:
-        config = load_config(args.config)
-        names = (("GITHUB_REPOSITORY",) if args.preparation_manifest and args.mode == "check" else
-                 ("OPENAI_API_KEY", "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY", "GITHUB_REPOSITORY"))
-        for name in names:
-            required(name)
-        if args.mode == "test":
-            result = test_connection(http, config)
+        if not scheduled_check_allowed(os.environ.get("GITHUB_EVENT_NAME")):
+            result = {"status": "deferred", "reason": "outside_night_window",
+                      "timezone": "Europe/Amsterdam", "window": "00:00-06:00"}
         else:
-            store = Store(http, config)
-            state = store.load()
-            preparation = None
-            if args.preparation_manifest:
-                preparation = preparation_settings(fork_tag_from_version_file(args.fork_version_file),
-                                                   required("GITHUB_SHA"), args.preparation_manifest)
-            result = check(http, store, state, config, preparation=preparation)
+            http = Http()
+            config = load_config(args.config)
+            names = (("GITHUB_REPOSITORY",) if args.preparation_manifest and args.mode == "check" else
+                     ("OPENAI_API_KEY", "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY", "GITHUB_REPOSITORY"))
+            for name in names:
+                required(name)
+            if args.mode == "test":
+                result = test_connection(http, config)
+            else:
+                store = Store(http, config)
+                state = store.load()
+                preparation = None
+                if args.preparation_manifest:
+                    preparation = preparation_settings(fork_tag_from_version_file(args.fork_version_file),
+                                                       required("GITHUB_SHA"), args.preparation_manifest)
+                result = check(http, store, state, config, preparation=preparation)
         text = "Telegram release watch: " + json.dumps(result, sort_keys=True)
         print(text)
         if os.environ.get("GITHUB_STEP_SUMMARY"):

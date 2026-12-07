@@ -2,7 +2,14 @@
 
 Release Watch remains the single scheduled upstream detector. After a completed
 default-branch check, **Prepare fork update** can prepare a source candidate and
-request Windows verification. It never advances `codex/no-stories`, calls the
+request Windows verification. Its scheduled source check targets 03:00
+Europe/Amsterdam (Netherlands) and runs only during the 00:00-06:00 local start
+window. A late daytime scheduled check is deferred to the next night. Manual
+operator checks can run immediately. The night guard controls the Watch start;
+downstream preparation/builds may start or finish later due to GitHub queues.
+See [Watch operation](release-watch.md).
+
+It never advances `codex/no-stories`, calls the
 signed publisher, changes the installed baseline or installs an update.
 
 ## Selection and state
@@ -135,7 +142,13 @@ an uncertain delivery is preserved and is not automatically sent again.
 
 Publication still needs an explicit owner instruction identifying the candidate.
 An update alert, successful checks or permission to configure this automation is
-not that instruction. After confirmation, review the complete current diff and
+not that instruction. Pushover links to the exact verification run; it has no
+approval button and does not create a chat message. Return to this chat with
+that link and an explicit instruction, for example "Publish this candidate",
+or name the version and candidate SHA. One confirmation applies to that exact
+candidate, while later candidates need their own confirmation.
+
+After confirmation, review the complete current diff and
 remaining acceptance limits, then use the existing protected release procedure.
 
 GitHub's automatic token does not start push workflows when it creates a branch.

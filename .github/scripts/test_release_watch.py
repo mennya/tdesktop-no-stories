@@ -1,4 +1,11 @@
 import copy
+import io
+import sys
+import tempfile
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import json
 import os
 import unittest
@@ -433,6 +440,124 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(notify.call_count, 1)
         self.assertIn("ТЕСТ", notify.call_args.args[1])
         self.assertFalse(result["release_state_changed"])
+
+
+def _amsterdam_iana_available():
+    try:
+        ZoneInfo("Europe/Amsterdam")
+    except ZoneInfoNotFoundError:
+        return False
+    return True
+
+HAS_AMSTERDAM_IANA = _amsterdam_iana_available()
+
+class NightWindowTests(unittest.TestCase):
+    def assert_schedule_times(self, cases):
+        for utc_time, allowed in cases:
+            with self.subTest(utc_time=utc_time, allowed=allowed):
+                instant = datetime.fromisoformat(utc_time.replace("Z", "+00:00"))
+                self.assertIs(watch.scheduled_check_allowed("schedule", instant), allowed)
+
+    @unittest.skipUnless(HAS_AMSTERDAM_IANA, "Europe/Amsterdam IANA tzdata unavailable")
+    def test_winter_midnight_inclusive_and_six_exclusive(self):
+        self.assert_schedule_times([
+            ("2026-01-15T22:59:59Z", False),
+            ("2026-01-15T23:00:00Z", True),
+            ("2026-01-16T04:59:59.999999Z", True),
+            ("2026-01-16T05:00:00Z", False),
+            ("2026-01-16T12:00:00Z", False),
+        ])
+
+    @unittest.skipUnless(HAS_AMSTERDAM_IANA, "Europe/Amsterdam IANA tzdata unavailable")
+    def test_summer_midnight_inclusive_and_six_exclusive(self):
+        self.assert_schedule_times([
+            ("2026-07-15T21:59:59Z", False),
+            ("2026-07-15T22:00:00Z", True),
+            ("2026-07-16T03:59:59.999999Z", True),
+            ("2026-07-16T04:00:00Z", False),
+            ("2026-07-16T12:00:00Z", False),
+        ])
+
+    @unittest.skipUnless(HAS_AMSTERDAM_IANA, "Europe/Amsterdam IANA tzdata unavailable")
+    def test_spring_dst_jump_keeps_local_night_boundary(self):
+        self.assert_schedule_times([
+            ("2026-03-28T22:59:59Z", False),
+            ("2026-03-28T23:00:00Z", True),
+            ("2026-03-29T00:59:59Z", True),
+            ("2026-03-29T01:00:00Z", True),
+            ("2026-03-29T03:59:59Z", True),
+            ("2026-03-29T04:00:00Z", False),
+        ])
+
+    @unittest.skipUnless(HAS_AMSTERDAM_IANA, "Europe/Amsterdam IANA tzdata unavailable")
+    def test_fall_dst_repeated_hour_is_allowed_but_six_is_not(self):
+        self.assert_schedule_times([
+            ("2026-10-24T21:59:59Z", False),
+            ("2026-10-24T22:00:00Z", True),
+            ("2026-10-25T00:30:00Z", True),
+            ("2026-10-25T01:30:00Z", True),
+            ("2026-10-25T04:59:59Z", True),
+            ("2026-10-25T05:00:00Z", False),
+        ])
+
+    @unittest.skipUnless(HAS_AMSTERDAM_IANA, "Europe/Amsterdam IANA tzdata unavailable")
+    def test_omitted_time_uses_current_aware_utc_instant(self):
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                instant = cls(2026, 7, 15, 22, 0, tzinfo=timezone.utc)
+                return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
+
+        with patch.object(watch, "datetime", FrozenDateTime):
+            self.assertIs(watch.scheduled_check_allowed("schedule"), True)
+
+    def test_scheduled_naive_datetime_is_rejected(self):
+        with patch.object(watch, "ZoneInfo", return_value=timezone.utc):
+            with self.assertRaises(watch.WatchError) as raised:
+                watch.scheduled_check_allowed("schedule", datetime(2026, 1, 16, 3, 0))
+        self.assertEqual(raised.exception.code, "NIGHT_CHECK_TIME_INVALID")
+
+    def test_missing_iana_timezone_fails_closed(self):
+        with patch.object(watch, "ZoneInfo", side_effect=ZoneInfoNotFoundError("fixture")):
+            with self.assertRaises(watch.WatchError) as raised:
+                watch.scheduled_check_allowed("schedule", datetime(2026, 1, 16, 2, 0, tzinfo=timezone.utc))
+        self.assertEqual(raised.exception.code, "NIGHT_TIMEZONE_UNAVAILABLE")
+
+    def test_non_schedule_events_bypass_timezone_backend(self):
+        for event in ("workflow_dispatch", "push", "workflow_run", "", None):
+            with self.subTest(event=event):
+                with patch.object(watch, "ZoneInfo", side_effect=AssertionError("timezone lookup forbidden")) as zone:
+                    # A manual request is an explicit override even if its optional
+                    # time would be invalid for an automatic scheduled request.
+                    self.assertIs(watch.scheduled_check_allowed(event, datetime(2026, 1, 16, 12, 0)), True)
+                    zone.assert_not_called()
+
+    def test_main_daytime_schedule_defers_before_any_external_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = Path(directory) / "preparation-manifest.json"
+            arguments = ["release_watch.py", "--mode", "check", "--config", "not-loaded.json",
+                         "--preparation-manifest", str(manifest)]
+            output = io.StringIO()
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}, clear=True):
+                with patch.object(sys, "argv", arguments), redirect_stdout(output):
+                    with patch.object(watch, "scheduled_check_allowed", return_value=False), \
+                            patch.object(watch, "Http") as http, \
+                            patch.object(watch, "load_config") as config, \
+                            patch.object(watch, "Store") as store, \
+                            patch.object(watch, "classify") as classify, \
+                            patch.object(watch, "pushover") as pushover, \
+                            patch.object(watch, "write_preparation_manifest") as write_manifest:
+                        self.assertEqual(watch.main(), 0)
+            text = output.getvalue().strip()
+            result = json.loads(text[text.index("{"):])
+            self.assertEqual(result["status"], "deferred")
+            self.assertEqual(result["reason"], "outside_night_window")
+            self.assertEqual(result["window"], "00:00-06:00")
+            self.assertEqual(result["timezone"], "Europe/Amsterdam")
+            for collaborator in (http, config, store, classify, pushover, write_manifest):
+                collaborator.assert_not_called()
+            self.assertFalse(manifest.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 if __name__ == "__main__":
