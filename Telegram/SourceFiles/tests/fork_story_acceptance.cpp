@@ -98,6 +98,16 @@ struct StoryState {
 	return nullptr;
 }
 
+[[nodiscard]] Info::Profile::TopBarActionButton *FindMessageAction(not_null<ProfileTopBar*> bar) {
+	for (const auto button : FindAll<Info::Profile::TopBarActionButton>(bar)) {
+		if (button->accessibleName() == tr::lng_profile_action_short_message(tr::now)
+			&& ReadButtonState(button).usable() && !button->rect().isEmpty()) {
+			return button;
+		}
+	}
+	return nullptr;
+}
+
 // This goes through the same TL -> Data::Stories store -> peer update stream
 // as a received story source. It contains no media/network/account identifier.
 void ApplyUnreadStory(not_null<UserData*> peer) {
@@ -366,23 +376,52 @@ void AppendForkStoryAcceptance(
 		.name = u"fork stories: real self profile has no add story action"_q,
 		.skipReason = skipReason,
 		.until = [=] {
-			return state->owner && Settled(state) && FindProfile(state->owner->user());
+			if (!state->owner || !Settled(state)) return false;
+			const auto self = FindProfile(state->owner->user());
+			return self && FindMessageAction(self);
 		},
 		.then = [=] {
 			const auto self = FindProfile(state->owner->user());
+			const auto message = FindMessageAction(self);
 			const auto buttons = FindAll<Info::Profile::TopBarActionButton>(self);
-			auto photo = false;
+			auto ordinaryMessages = 0;
 			auto addStory = false;
 			for (const auto button : buttons) {
 				if (!button->isVisible()) continue;
-				photo |= button->accessibleName() == tr::lng_profile_set_photo_button(tr::now);
+				ordinaryMessages += button->accessibleName() == tr::lng_profile_action_short_message(tr::now);
 				addStory |= button->accessibleName() == tr::lng_story_add_button(tr::now);
 			}
 			PrepareMenu(state->selfMenu);
 			self->forkStoryAcceptanceFillMenu(Controller(state->owner), AddAction(state->selfMenu));
 			const auto view = self->forkStoryAcceptanceSnapshot();
-			state->selfProfile = photo && !addStory && !view.hasOutline
+			// With Stories disabled, the real MainMenu opens ordinary Profile,
+			// whose normal action is Message. Set Photo belongs to Source::Stories
+			// and is not an ordinary-Profile control. Keep the actual absence and
+			// menu checks, then prove the ordinary action with genuine Qt input.
+			state->selfProfile = message && ordinaryMessages == 1 && view.profileSource
+				&& view.peer == state->owner->user() && view.userpicButton
+				&& view.userpicButton->isVisible() && !addStory && !view.hasOutline
 				&& NoStoryActions(state->selfMenu, false);
+			if (message) Click(message);
+			// The click may replace/delete this profile: retain no widget across
+			// the event-loop turn, observe the real controller target afterwards.
+			state->changedAt = crl::now();
+		},
+	});
+	runner->add({
+		.name = u"fork stories: self profile ordinary message action opens saved messages"_q,
+		.skipReason = skipReason,
+		.until = [=] {
+			const auto controller = Controller(state->owner);
+			return controller && Settled(state)
+				&& controller->activeChatCurrent().peer() == state->owner->user();
+		},
+		.then = [=] {
+			const auto controller = Controller(state->owner);
+			const auto key = controller ? controller->activeChatCurrent() : Dialogs::Key();
+			const auto history = key.history();
+			state->selfProfile &= controller && history && key.peer() == state->owner->user()
+				&& history->peer == state->owner->user();
 			record("stories_self_profile_hidden", state->selfProfile);
 			record("stories_hidden", state->fixture && state->dialogs && state->context
 				&& state->profileHidden && state->noRing && state->normalUserpic
