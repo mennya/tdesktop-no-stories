@@ -19,7 +19,11 @@
 #include "main/main_strict_mute.h"
 #include "mtproto/mtproto_dc_options.h"
 #include "storage/storage_account.h"
+#include "storage/storage_domain.h"
+#include "storage/cache/storage_cache_database.h"
+#include "data/components/recent_peers.h"
 #include "data/data_session.h"
+#include "data/data_types.h"
 #include "data/data_user.h"
 #include "data/data_chat.h"
 #include "data/data_thread.h"
@@ -29,6 +33,9 @@
 #include "dialogs/dialogs_main_list.h"
 #include "dialogs/ui/dialogs_stories_list.h"
 #include "history/history.h"
+#include "history/view/history_view_top_bar_widget.h"
+#include "info/profile/info_profile_top_bar.h"
+#include "ui/empty_userpic.h"
 #include "history/history_item.h"
 #include "history/history_unread_things.h"
 #include "window/window_controller.h"
@@ -44,12 +51,16 @@
 #include "ui/widgets/menu/menu_add_action_callback_factory.h"
 #include "ui/widgets/menu/menu_item_base.h"
 #include "styles/style_dialogs.h"
+#include "styles/style_info.h"
+#include "styles/style_info_profile_top_bar.h"
+#include "styles/style_window.h"
 #include "styles/style_widgets.h"
 #include "styles/style_userpic_button.h"
 #include "lang/lang_keys.h"
 #include "mainwindow.h"
 #include "settings.h"
 #include <QtCore/QDir>
+#include <QtCore/QBuffer>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
 #include <QtCore/QEventLoop>
@@ -62,6 +73,7 @@
 #include <QtWidgets/QApplication>
 #include <QtNetwork/QHostAddress>
 #include <QtNetwork/QTcpSocket>
+#include <cmath>
 
 namespace Window {
 void PeerMenuAddStrictMuteAction(
@@ -76,6 +88,8 @@ constexpr auto kSelfA = uint64(910001);
 constexpr auto kSelfB = uint64(910002);
 constexpr auto kOther = uint64(920001);
 constexpr auto kPreference = "fork.feature-acceptance.role.v1";
+
+enum class AvatarSurface { Chat, Profile, Menu };
 
 struct State {
     QString phase;
@@ -92,17 +106,25 @@ struct State {
     base::unique_qptr<Ui::PopupMenu> menu;
     Ui::PeerUserpicView photoView;
     std::shared_ptr<QImage> lateView;
-    std::unique_ptr<Ui::UserpicButton> avatar;
-    std::unique_ptr<Ui::UserpicButton> profileAvatar;
+    Ui::PeerUserpicView accountBView;
     std::unique_ptr<QTimer> avatarClock;
+    QPointer<Ui::GenericBox> avatarMenu;
     crl::time avatarChangedAt = 0;
-    bool avatarReady = false;
-    bool providerPersonal = false;
-    bool providerRemovedImmediately = false;
-    bool widgetPersonal = false;
-    bool profilePersonal = false;
-    bool widgetRemoved = false;
-    bool profileRemoved = false;
+    AvatarSurface avatarSurface = AvatarSurface::Chat;
+    UserData *surfacePeer = nullptr;
+    bool accountFoundA = false;
+    bool accountFoundB = false;
+    bool cacheReadA = false;
+    bool cacheReadB = false;
+    bool cacheOwnA = false;
+    bool cacheOwnB = false;
+    bool initialAvatarPersistence = false;
+    bool surfacePersonal[3] = {};
+    bool surfaceInitials[3] = {};
+    bool surfaceLate[3] = {};
+    bool surfaceRestored[3] = {};
+    bool switchA = false;
+    bool switchB = false;
     std::unique_ptr<QWidget> canvas;
     uint64 anchor = 0;
     crl::time flushStarted = 0;
@@ -134,7 +156,9 @@ void Photo(not_null<UserData*> peer, bool personal, int id = 71) {
 }
 
 QImage Paint(not_null<PeerData*> peer, Ui::PeerUserpicView &view) {
-    auto image = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
+    const auto ratio = style::DevicePixelRatio();
+    auto image = QImage(64 * ratio, 64 * ratio, QImage::Format_ARGB32_Premultiplied);
+    image.setDevicePixelRatio(ratio);
     image.fill(Qt::transparent);
     auto painter = QPainter(&image);
     peer->paintUserpic(painter, view, 0, 0, 64, true);
@@ -149,6 +173,89 @@ bool ContainsMarker(const QImage &image) {
         }
     }
     return false;
+}
+
+// A positive oracle bypasses the photo-provider decision under test. Compare
+// real surface pixels with the separately constructed known-name initials at
+// the declared size; also require actual foreground glyphs and centered bounds.
+// A blank, clipped, shifted or merely non-magenta frame cannot satisfy this.
+bool Initials(const QImage &image, not_null<PeerData*> peer, int referenceSize = 0) {
+    if (image.isNull() || image.width() != image.height() || image.width() < 24) return false;
+    const auto size = image.width();
+    const auto full = referenceSize ? referenceSize : size;
+    auto expected = QImage(full, full, QImage::Format_ARGB32_Premultiplied);
+    expected.fill(Qt::transparent);
+    auto painter = QPainter(&expected);
+    auto empty = Ui::EmptyUserpic(Ui::EmptyUserpic::UserpicColor(peer->colorIndex()), peer->name());
+    empty.paintCircle(painter, 0, 0, full, full);
+    painter.end();
+    if (full != size) expected = expected.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    const auto near = [](QColor a, QColor b, int tolerance) {
+        return std::abs(a.red() - b.red()) <= tolerance
+            && std::abs(a.green() - b.green()) <= tolerance
+            && std::abs(a.blue() - b.blue()) <= tolerance
+            && std::abs(a.alpha() - b.alpha()) <= tolerance;
+    };
+    auto compared = 0, matched = 0, glyphs = 0;
+    auto bounds = QRect();
+    const auto foreground = st::historyPeerUserpicFg->c;
+    for (auto y = 0; y != size; ++y) {
+        for (auto x = 0; x != size; ++x) {
+            const auto dx = x - size / 2., dy = y - size / 2.;
+            if (dx * dx + dy * dy > size * size * 0.18) continue;
+            const auto actual = image.pixelColor(x, y);
+            ++compared;
+            if (near(actual, expected.pixelColor(x, y), 3)) ++matched;
+            if (near(actual, foreground, 3)) {
+                ++glyphs;
+                bounds = bounds.united(QRect(x, y, 1, 1));
+            }
+        }
+    }
+    return compared > 0 && matched * 100 >= compared * 99
+        && glyphs > size * size / 100 && glyphs < size * size / 3
+        && bounds.width() > size / 5 && bounds.height() > size / 6
+        && std::abs(bounds.center().x() - size / 2) <= size / 8
+        && std::abs(bounds.center().y() - size / 2) <= size / 8
+        && !ContainsMarker(image);
+}
+
+QByteArray CachedPhoto(QColor color) {
+    auto image = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
+    image.fill(color);
+    {
+        // A genuine photo has details, also observed by the Story baseline.
+        auto painter = QPainter(&image);
+        painter.fillRect(QRect(24, 24, 16, 16), QColor(19, 23, 29));
+    }
+    auto bytes = QByteArray();
+    auto buffer = QBuffer(&bytes);
+    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) return {};
+    return bytes;
+}
+
+void PutCachedPhoto(not_null<UserData*> peer, QColor color) {
+    peer->owner().cache().put(peer->userpicLocation().file().cacheKey(),
+        Storage::Cache::Database::TaggedValue(CachedPhoto(color), Data::kImageCacheTag));
+}
+
+void ReadCachedPhotos(const std::shared_ptr<State> &s) {
+    s->cacheReadA = s->cacheReadB = false;
+    s->cacheOwnA = s->cacheOwnB = false;
+    for (auto account = 0; account != 2; ++account) {
+        const auto peer = account ? s->peerB : s->peerA;
+        peer->owner().cache().get(peer->userpicLocation().file().cacheKey(),
+            [s, account](QByteArray &&bytes) {
+                // Database callbacks run on its queue. No Qt/account/State access
+                // there: transfer owned bytes to the ordinary main event loop.
+                crl::on_main([s, account, bytes = std::move(bytes)] {
+                    const auto expected = CachedPhoto(account ? QColor(3, 197, 251) : QColor(251, 3, 197));
+                    const auto own = !expected.isEmpty() && bytes == expected;
+                    if (account) { s->cacheOwnB = own; s->cacheReadB = true; }
+                    else { s->cacheOwnA = own; s->cacheReadA = true; }
+                });
+            });
+    }
 }
 
 bool FillMarker(not_null<PeerData*> peer) {
@@ -167,7 +274,7 @@ void InjectIncoming(not_null<Main::Session*> session, uint64 caller, uint64 id) 
             MTP_vector<MTPstring>({MTP_string("offline-fixture")})))));
 }
 
-Main::Account *Account(const QString &role, uint64 self, bool &found) {
+Main::Account *Account(const QString &role, uint64 self, bool restart, bool &found) {
     auto &domain = Core::App().domain();
     Main::Account *result = nullptr;
     for (const auto &[index, candidate] : domain.accounts()) {
@@ -178,17 +285,203 @@ Main::Account *Account(const QString &role, uint64 self, bool &found) {
         }
     }
     found = (result != nullptr);
+    if (restart && (!result || !result->sessionExists())) return nullptr;
     if (!result) {
         result = domain.add(MTP::Environment::Test);
         result->local().writePref<QString>(kPreference, role);
     }
-    if (!result->sessionExists()) result->createSession(Self(self));
+    if (!result->sessionExists()) {
+        result->createSession(Self(self));
+        result->local().writeMtpData();
+        result->local().writeMtpConfig();
+        result->local().writeSelf();
+    }
     if (result->session().userId() != UserId(self)) return nullptr;
     return result;
 }
 
 QString Unavailable(const std::shared_ptr<State> &s) {
     return s->ready ? QString() : u"offline synthetic account fixture unavailable"_q;
+}
+
+struct Surface {
+    QWidget *widget = nullptr;
+    Ui::UserpicButton *button = nullptr;
+    QRect picture;
+    bool geometry = false;
+};
+
+QRect ButtonPicture(not_null<Ui::UserpicButton*> button, const style::UserpicButton &st) {
+    const auto x = (st.photoPosition.x() < 0) ? (button->width() - st.photoSize) / 2 : st.photoPosition.x();
+    const auto y = (st.photoPosition.y() < 0) ? (button->height() - st.photoSize) / 2 : st.photoPosition.y();
+    return QRect(x, y, st.photoSize, st.photoSize);
+}
+
+Surface CurrentSurface(const std::shared_ptr<State> &s) {
+    const auto window = Core::App().activePrimaryWindow();
+    if (!window || !s->surfacePeer) return {};
+    const auto root = window->widget().get();
+    if (s->avatarSurface == AvatarSurface::Profile) {
+        for (const auto bar : FindAll<Info::Profile::TopBar>(root)) {
+            const auto view = bar->forkStoryAcceptanceSnapshot();
+            if (!bar->isVisible() || view.peer != s->surfacePeer || !view.profileSource) continue;
+            const auto expected = QRect((bar->width() - st::infoProfileTopBarPhotoSize) / 2,
+                st::infoProfileTopBarPhotoTop, st::infoProfileTopBarPhotoSize, st::infoProfileTopBarPhotoSize);
+            return {bar, nullptr, view.userpicGeometry,
+                view.userpicButton && view.userpicButton->isVisible()
+                    && view.userpicGeometry == expected && bar->rect().contains(expected)};
+        }
+    } else if (s->avatarSurface == AvatarSurface::Chat) {
+        for (const auto bar : FindAll<HistoryView::TopBarWidget>(root)) {
+            if (!bar->isVisible() || bar->forkAcceptancePeer() != s->surfacePeer) continue;
+            const auto button = dynamic_cast<Ui::UserpicButton*>(bar->forkAcceptanceUserpic());
+            if (!button || button->forkAcceptancePeer() != s->surfacePeer) continue;
+            const auto picture = button->forkAcceptancePhotoGeometry();
+            return {button, button, picture, button->isVisible()
+                && picture == ButtonPicture(button, st::topBarInfoButton)
+                && button->rect().contains(picture) && bar->rect().contains(button->geometry())};
+        }
+    } else {
+        for (const auto box : FindAll<Ui::GenericBox>(root)) {
+            if (!box->isVisible()) continue;
+            for (const auto button : FindAll<Ui::UserpicButton>(box)) {
+                if (button->forkAcceptancePeer() != s->surfacePeer) continue;
+                const auto picture = button->forkAcceptancePhotoGeometry();
+                return {button, button, picture, button->isVisible()
+                    && picture == ButtonPicture(button, st::mainMenuUserpic)
+                    && button->rect().contains(picture)
+                    && box->rect().contains(QRect(button->mapTo(box, QPoint()), button->size()))};
+            }
+        }
+    }
+    return {};
+}
+
+void OpenAvatarSurface(const std::shared_ptr<State> &s, AvatarSurface surface, not_null<UserData*> peer) {
+    if (s->avatarMenu) s->avatarMenu->closeBox();
+    s->avatarMenu = nullptr;
+    s->avatarSurface = surface;
+    s->surfacePeer = peer;
+    const auto controller = Core::App().activePrimaryWindow()->sessionController();
+    if (surface == AvatarSurface::Profile) controller->showPeerInfo(peer);
+    else if (surface == AvatarSurface::Chat) {
+        // The real primary chat header shows its avatar in one-column layout.
+        // Stay strictly below the normal two-column minimum, rather than
+        // checking a hidden control at exactly that breakpoint.
+        Core::App().activePrimaryWindow()->widget()->resize(
+            st::columnMinimalWidthMain + st::columnMinimalWidthLeft / 2, 760);
+        controller->showPeerHistory(peer);
+    }
+    else {
+        // The genuine peer-menu contact confirmation owns this standard avatar.
+        // Merely opening and closing it sends no delete/contact request: the
+        // confirmed callback is never invoked by this acceptance fixture.
+        Window::PeerMenuDeleteContact(controller, peer);
+    }
+    s->avatarChangedAt = crl::now();
+}
+
+bool AvatarSurfaceReady(const std::shared_ptr<State> &s) {
+    const auto surface = CurrentSurface(s);
+    return surface.widget && crl::now() - s->avatarChangedAt >= 650
+        && (!surface.button || !surface.button->forkAcceptanceAnimating());
+}
+
+QImage SurfaceFrame(const std::shared_ptr<State> &s) {
+    const auto surface = CurrentSurface(s);
+    return (surface.widget && surface.geometry && surface.picture.isValid())
+        ? surface.widget->grab(surface.picture).toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied)
+        : QImage();
+}
+
+bool SurfaceInitials(const std::shared_ptr<State> &s, not_null<UserData*> peer) {
+    const auto image = SurfaceFrame(s);
+    const auto referenceSize = (s->avatarSurface == AvatarSurface::Profile)
+        ? int(st::infoProfileTopBarPhotoSize * image.devicePixelRatio()) : 0;
+    return Initials(image, peer, referenceSize);
+}
+
+bool SurfaceMarker(const std::shared_ptr<State> &s) {
+    const auto image = SurfaceFrame(s);
+    auto pixels = 0;
+    for (auto y = 0; y != image.height(); ++y) {
+        for (auto x = 0; x != image.width(); ++x) {
+            if (image.pixelColor(x, y) == QColor(251, 3, 197)) ++pixels;
+        }
+    }
+    return !image.isNull() && pixels > image.width() * image.height() / 4;
+}
+
+void RememberMenu(const std::shared_ptr<State> &s) {
+    if (s->avatarSurface != AvatarSurface::Menu) return;
+    const auto surface = CurrentSurface(s);
+    auto widget = surface.widget;
+    while (widget) {
+        if (const auto box = dynamic_cast<Ui::GenericBox*>(widget)) {
+            s->avatarMenu = box;
+            break;
+        }
+        widget = widget->parentWidget();
+    }
+}
+
+void AppendAvatarSurface(not_null<Runner*> runner, const std::shared_ptr<State> &s, AvatarSurface surface) {
+    const auto index = int(surface);
+    const auto label = (surface == AvatarSurface::Chat) ? u"chat"_q
+        : (surface == AvatarSurface::Profile) ? u"profile"_q : u"peer-menu confirmation"_q;
+    runner->add({
+        .name = u"fork avatars: actual "_q + label + u" personal-photo pixels"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .run = [=] {
+            Photo(s->peerA, true);
+            s->photoView = s->peerA->createUserpicView();
+            OpenAvatarSurface(s, surface, s->peerA);
+        },
+        .until = [=] { return AvatarSurfaceReady(s); },
+        .then = [=] {
+            RememberMenu(s);
+            s->surfacePersonal[index] = ContainsMarker(Paint(s->peerA, s->photoView)) && SurfaceMarker(s);
+            Check(s->surfacePersonal[index], label + u" actual personal-photo positive pixels"_q);
+            s->lateView = s->photoView.cloud;
+            Photo(s->peerA, false);
+            Check(Initials(Paint(s->peerA, s->photoView), s->peerA), label + u" provider immediately shows initials"_q);
+            s->avatarChangedAt = crl::now();
+        },
+    });
+    runner->add({
+        .name = u"fork avatars: actual "_q + label + u" centered initials after removal"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return AvatarSurfaceReady(s); },
+        .then = [=] {
+            s->surfaceInitials[index] = SurfaceInitials(s, s->peerA);
+            Check(s->surfaceInitials[index], label + u" actual initials, nonblank and correct geometry"_q);
+            if (s->lateView) s->lateView->fill(QColor(251, 3, 197));
+            s->avatarChangedAt = crl::now();
+        },
+    });
+    runner->add({
+        .name = u"fork avatars: actual "_q + label + u" obsolete completion stays initials"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return AvatarSurfaceReady(s); },
+        .then = [=] {
+            s->surfaceLate[index] = s->lateView && Initials(Paint(s->peerA, s->photoView), s->peerA)
+                && SurfaceInitials(s, s->peerA);
+            Check(s->surfaceLate[index], label + u" stale photo completion cannot replace initials"_q);
+            Photo(s->peerA, true);
+            s->avatarChangedAt = crl::now();
+        },
+    });
+    runner->add({
+        .name = u"fork avatars: actual "_q + label + u" same-ID personal-photo restore"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return AvatarSurfaceReady(s); },
+        .then = [=] {
+            s->surfaceRestored[index] = ContainsMarker(Paint(s->peerA, s->photoView)) && SurfaceMarker(s);
+            Check(s->surfaceRestored[index], label + u" restored personal photo paints in its real surface"_q);
+            if (s->avatarMenu) s->avatarMenu->closeBox();
+            s->avatarMenu = nullptr;
+        },
+    });
 }
 
 void Finish(const std::shared_ptr<State> &s) {
@@ -203,7 +496,7 @@ void Finish(const std::shared_ptr<State> &s) {
     }
     if (s->phase == u"restart"_q) passed &= s->cases.value(u"account_restart_persistence"_q).toBool(false);
     for (const auto name : {"unmuted_attention", "personal_photo_pixels", "actual_stories_widget",
-                            "incoming_call_rings", "stories_live_ring_positive", "stories_normal_avatar_positive"}) {
+                            "incoming_call_rings", "stories_live_ring_positive", "stories_normal_avatar_positive", "avatar_initials_oracle"}) {
         passed &= s->controls.value(QString::fromLatin1(name)).toBool(false);
     }
     passed &= (FailureCount() == 0) && (SkippedCount() == 0);
@@ -234,8 +527,8 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
         // Release Qt children before either their parents or application/domain
         // teardown; the static Runner retains its callbacks until process exit.
         s->avatarClock.reset();
-        s->profileAvatar.reset();
-        s->avatar.reset();
+        if (s->avatarMenu) s->avatarMenu->closeBox();
+        s->avatarMenu = nullptr;
         s->menu.reset();
         s->canvas.reset();
     });
@@ -272,14 +565,38 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
             Record(s, "network_denied", denied);
             if (!denied) return;
             auto foundA = false, foundB = false;
-            s->a = Account(u"A"_q, kSelfA, foundA);
+            s->a = Account(u"A"_q, kSelfA, s->phase == u"restart"_q, foundA);
             if (!s->a) return;
             Core::App().domain().activate(s->a);
-            s->b = Account(u"B"_q, kSelfB, foundB);
+            s->b = Account(u"B"_q, kSelfB, s->phase == u"restart"_q, foundB);
             if (!s->b) return;
-            s->peerA = s->a->session().data().processUser(Self(kOther, false));
-            s->peerB = s->b->session().data().processUser(Self(kOther, false));
-            for (const auto peer : {s->peerA, s->peerB}) peer->setName(u"Synthetic Peer"_q, {}, {}, {});
+            s->accountFoundA = foundA;
+            s->accountFoundB = foundB;
+            if (s->phase == u"restart"_q) {
+                // Restore ordinary encrypted RecentPeers records BEFORE any
+                // synthetic TL/name/photo update could overwrite stored flags.
+                s->a->local().readSearchSuggestions();
+                s->b->local().readSearchSuggestions();
+                s->peerA = s->a->session().data().userLoaded(UserId(kOther));
+                s->peerB = s->b->session().data().userLoaded(UserId(kOther));
+            } else {
+                s->peerA = s->a->session().data().processUser(Self(kOther, false));
+                s->peerB = s->b->session().data().processUser(Self(kOther, false));
+                s->peerA->setName(u"Synthetic Peer"_q, {}, {}, {});
+                s->peerB->setName(u"Different Account"_q, {}, {}, {});
+                Photo(s->peerA, true);
+                Photo(s->peerB, false);
+                PutCachedPhoto(s->peerA, QColor(251, 3, 197));
+                PutCachedPhoto(s->peerB, QColor(3, 197, 251));
+            }
+            if (!s->peerA || !s->peerB) {
+                Record(s, "account_restart_persistence", false);
+                return;
+            }
+            s->photoView = s->peerA->createUserpicView();
+            s->accountBView = s->peerB->createUserpicView();
+            s->peerA->loadUserpic();
+            ReadCachedPhotos(s);
             s->history = s->a->session().data().history(s->peerA);
             s->history->clearFolder();
             s->a->session().data().chatsList()->setLoaded();
@@ -289,16 +606,58 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
                 .from = s->peerA->id, .date = 1700000000}, {u"Synthetic message"_q}, MTP_messageMediaEmpty());
             s->history->updateChatListExistence();
             s->history->setChatListTimeId(1700000000);
+            Core::App().domain().activate(s->a);
+            Core::App().activePrimaryWindow()->widget()->resize(640, 760);
+            s->canvas = std::make_unique<QWidget>();
+            // Tick the REAL animation manager with the existing harness clock
+            // protocol; neither disable animation nor inject settled values.
+            s->avatarClock = std::make_unique<QTimer>();
+            QObject::connect(s->avatarClock.get(), &QTimer::timeout, s->canvas.get(), [] {
+                SettlePostponedCalls();
+                Core::App().animationManager().update();
+            });
+            s->avatarClock->start(16);
+
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: restore actual account photo policy and disk cache"_q,
+        .until = [=] {
+            return s->peerA && s->peerB && s->cacheReadA && s->cacheReadB
+                && s->photoView.cloud && !s->photoView.cloud->isNull();
+        },
+        .then = [=] {
+            s->initialAvatarPersistence = s->peerA->id == s->peerB->id && s->peerA != s->peerB
+                && s->peerA->name() == u"Synthetic Peer"_q
+                && s->peerB->name() == u"Different Account"_q
+                && s->peerA->hasPersonalPhoto() && !s->peerB->hasPersonalPhoto()
+                && s->peerA->userpicPhotoId() == 71 && s->peerB->userpicPhotoId() == 71
+                && s->peerA->userpicLocation().file().cacheKey() == s->peerB->userpicLocation().file().cacheKey()
+                && &s->a->session().data().cache() != &s->b->session().data().cache()
+                && s->cacheOwnA && s->cacheOwnB
+                && ContainsMarker(Paint(s->peerA, s->photoView))
+                && Initials(Paint(s->peerB, s->accountBView), s->peerB);
+            Check(s->initialAvatarPersistence, u"actual account-local avatar metadata/cache restored"_q);
+            const auto actualInitials = Paint(s->peerB, s->accountBView);
+            auto blank = actualInitials;
+            blank.fill(QColor(19, 23, 29));
+            auto shifted = blank;
+            {
+                auto painter = QPainter(&shifted);
+                painter.drawImage(QPoint(shifted.width() / 3, 0), actualInitials);
+            }
+            Control(s, "avatar_initials_oracle", Initials(actualInitials, s->peerB)
+                && !Initials(blank, s->peerB) && !Initials(shifted, s->peerB));
             if (s->phase == u"restart"_q) {
-                Record(s, "account_restart_persistence", foundA && foundB
+                Record(s, "account_restart_persistence", s->accountFoundA && s->accountFoundB
+                    && s->initialAvatarPersistence
                     && Main::IsStrictMuted(s->peerA) && !Main::IsStrictMuted(s->peerB));
             }
+            // These mutations happen only AFTER the second process observed
+            // the stored contrast; a missing restore can never be reseeded.
             s->a->session().strictMute().set(s->peerA, false);
             s->b->session().strictMute().set(s->peerB, false);
-            Core::App().domain().activate(s->a);
-            s->canvas = std::make_unique<QWidget>();
-            s->canvas->resize(512, 512);
-            s->ready = true;
+            s->ready = s->initialAvatarPersistence;
         },
     });
     AppendForkStoryAcceptance(runner,
@@ -376,89 +735,60 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
             Record(s, "strict_mute_notifications", blocked && allowed);
         },
     });
+    for (const auto surface : {AvatarSurface::Chat, AvatarSurface::Profile, AvatarSurface::Menu}) {
+        AppendAvatarSurface(runner, s, surface);
+    }
     runner->add({
-        .name = u"fork acceptance: actual personal-photo provider and widgets"_q,
+        .name = u"fork acceptance: actual avatar surfaces complete"_q,
         .skipReason = [=] { return Unavailable(s); },
         .then = [=] {
-            Photo(s->peerA, true);
-            s->photoView = s->peerA->createUserpicView();
-            if (!s->photoView.cloud) { Record(s, "personal_avatars", false); return; }
-            *s->photoView.cloud = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
-            s->photoView.cloud->fill(QColor(251, 3, 197));
-            s->providerPersonal = ContainsMarker(Paint(s->peerA, s->photoView));
-            Control(s, "personal_photo_pixels", s->providerPersonal);
-            s->avatar = std::make_unique<Ui::UserpicButton>(s->canvas.get(), s->peerA, st::defaultUserpicButton);
-            s->avatar->show();
-            s->widgetPersonal = ContainsMarker(s->avatar->grab().toImage());
-            const auto controller = Core::App().activePrimaryWindow()->sessionController();
-            s->profileAvatar = std::make_unique<Ui::UserpicButton>(s->canvas.get(), controller, s->peerA,
-                Ui::UserpicButton::Role::OpenPhoto, Ui::UserpicButton::Source::PeerPhoto, st::defaultUserpicButton);
-            s->profileAvatar->show();
-            s->profilePersonal = ContainsMarker(s->profileAvatar->grab().toImage());
-            // Hidden widgets do not necessarily receive compositor frames. Use
-            // the existing harness clock protocol to tick the REAL animation
-            // manager on the event loop; do not disable animation or fake values.
-            s->avatarClock = std::make_unique<QTimer>();
-            QObject::connect(s->avatarClock.get(), &QTimer::timeout, s->canvas.get(), [] {
-                SettlePostponedCalls();
-                Core::App().animationManager().update();
-            });
-            s->avatarClock->start(16);
-            s->lateView = s->photoView.cloud;
-            Photo(s->peerA, false);
-            // The real provider must revoke pixels immediately. The widget has
-            // its normal 500ms appearance animation; inspect its settled frame
-            // in the next stage rather than disabling or racing that animation.
-            s->providerRemovedImmediately = !ContainsMarker(Paint(s->peerA, s->photoView));
-            s->avatarChangedAt = crl::now();
-            s->avatarReady = true;
-        },
-    });
-    runner->add({
-        .name = u"fork acceptance: settled remote-photo hiding and obsolete completion"_q,
-        .skipReason = [=] { return !s->avatarReady ? u"avatar fixture unavailable"_q : Unavailable(s); },
-        .until = [=] {
-            return crl::now() - s->avatarChangedAt >= 100
-                && !s->avatar->forkAcceptanceAnimating() && !s->profileAvatar->forkAcceptanceAnimating();
-        },
-        .then = [=] {
-            s->widgetRemoved = !ContainsMarker(s->avatar->grab().toImage());
-            s->profileRemoved = !ContainsMarker(s->profileAvatar->grab().toImage());
-            s->lateView->fill(QColor(251, 3, 197));
-            Record(s, "avatar_late_completion", s->providerRemovedImmediately
-                && !ContainsMarker(Paint(s->peerA, s->photoView))
-                && !ContainsMarker(s->avatar->grab().toImage())
-                && !ContainsMarker(s->profileAvatar->grab().toImage()));
-            Photo(s->peerA, true);
-            s->avatarChangedAt = crl::now();
-        },
-    });
-    runner->add({
-        .name = u"fork acceptance: settled personal-photo restoration and account cache isolation"_q,
-        .skipReason = [=] { return !s->avatarReady ? u"avatar fixture unavailable"_q : Unavailable(s); },
-        .until = [=] {
-            return crl::now() - s->avatarChangedAt >= 100
-                && !s->avatar->forkAcceptanceAnimating() && !s->profileAvatar->forkAcceptanceAnimating();
-        },
-        .then = [=] {
-            s->avatarClock->stop();
-            const auto restored = ContainsMarker(Paint(s->peerA, s->photoView));
-            const auto restoredWidget = ContainsMarker(s->avatar->grab().toImage());
-            const auto restoredProfile = ContainsMarker(s->profileAvatar->grab().toImage());
-            Record(s, "personal_avatars", s->providerPersonal && s->widgetPersonal
-                && s->providerRemovedImmediately && s->widgetRemoved && restored && restoredWidget);
-            Record(s, "profile_avatar_pixels", s->profilePersonal && s->profileRemoved && restoredProfile);
-            Photo(s->peerB, false);
-            auto other = s->peerB->createUserpicView();
-            other.cloud = s->photoView.cloud;
-            other.cached = Paint(s->peerA, s->photoView);
-            const auto poisoned = ContainsMarker(other.cached);
-            const auto accountPixels = poisoned && !ContainsMarker(Paint(s->peerB, other));
-            Record(s, "account_isolation", s->peerA->id == s->peerB->id && s->peerA != s->peerB
-                && Main::IsStrictMuted(s->peerA) && !Main::IsStrictMuted(s->peerB)
-                && accountPixels && ContainsMarker(Paint(s->peerA, s->photoView)));
+            auto personal = true, initials = true, late = true, restored = true;
+            for (auto i = 0; i != 3; ++i) {
+                personal &= s->surfacePersonal[i];
+                initials &= s->surfaceInitials[i];
+                late &= s->surfaceLate[i];
+                restored &= s->surfaceRestored[i];
+            }
+            Control(s, "personal_photo_pixels", personal);
+            Record(s, "personal_avatars", personal && initials && restored);
+            Record(s, "profile_avatar_pixels", s->surfacePersonal[1] && s->surfaceInitials[1] && s->surfaceRestored[1]);
+            Record(s, "avatar_late_completion", late);
+            if (s->avatarMenu) s->avatarMenu->closeBox();
+            s->avatarMenu = nullptr;
             Core::App().domain().activate(s->b);
+            OpenAvatarSurface(s, AvatarSurface::Chat, s->peerB);
+            ReadCachedPhotos(s);
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: switched B keeps remote policy and own warm cache"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return s->cacheReadA && s->cacheReadB && AvatarSurfaceReady(s); },
+        .then = [=] {
+            auto poisoned = s->peerB->createUserpicView();
+            poisoned.cloud = s->photoView.cloud;
+            poisoned.cached = Paint(s->peerA, s->photoView);
+            s->switchB = Core::App().domain().active().session().userId() == UserId(kSelfB)
+                && !Main::IsStrictMuted(s->peerB) && !s->peerB->hasPersonalPhoto()
+                && s->cacheOwnB && ContainsMarker(poisoned.cached)
+                && Initials(Paint(s->peerB, poisoned), s->peerB)
+                && SurfaceInitials(s, s->peerB);
+            Check(s->switchB, u"post-switch B initials/cache/settings isolation"_q);
             Core::App().domain().activate(s->a);
+            OpenAvatarSurface(s, AvatarSurface::Chat, s->peerA);
+            ReadCachedPhotos(s);
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: switched A restores its personal photo and settings"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return s->cacheReadA && s->cacheReadB && AvatarSurfaceReady(s); },
+        .then = [=] {
+            s->switchA = Core::App().domain().active().session().userId() == UserId(kSelfA)
+                && Main::IsStrictMuted(s->peerA) && s->peerA->hasPersonalPhoto()
+                && s->cacheOwnA && ContainsMarker(Paint(s->peerA, s->photoView))
+                && SurfaceMarker(s);
+            Record(s, "account_isolation", s->initialAvatarPersistence && s->switchA && s->switchB);
         },
     });
     runner->add({
@@ -535,7 +865,18 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
     // the driver relaunches the same disposable profile for the restart phase.
     runner->add({.name = u"fork acceptance: flush account-local persistence"_q,
         .skipReason = [=] { return Unavailable(s); },
-        .run = [=] { s->flushStarted = crl::now(); },
+        .run = [=] {
+            for (const auto account : {s->a, s->b}) {
+                const auto peer = (account == s->a) ? s->peerA : s->peerB;
+                account->session().recentPeers().bump(peer);
+                account->local().writeSearchSuggestions();
+                account->local().writeMtpData();
+                account->local().writeMtpConfig();
+                account->local().writeSelf();
+            }
+            Core::App().domain().local().writeAccounts();
+            s->flushStarted = crl::now();
+        },
         .until = [=] { return crl::now() - s->flushStarted >= 3000; }});
 }
 } // namespace Test

@@ -1159,6 +1159,11 @@ const style::UserpicButton &TopBarWidget::infoButtonStyle() const {
 		: st::topBarInfoButton;
 }
 
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+PeerData *TopBarWidget::forkAcceptancePeer() const { return _activeChat.key.peer(); }
+QWidget *TopBarWidget::forkAcceptanceUserpic() const { return _info.data(); }
+#endif
+
 void TopBarWidget::refreshInfoButton() {
 	if (_activeChat.key.topic()
 		|| (_activeChat.section == Section::ChatsList

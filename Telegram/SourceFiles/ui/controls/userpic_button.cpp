@@ -251,6 +251,10 @@ void UserpicButton::prepare() {
 
 #if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
 bool UserpicButton::forkAcceptanceAnimating() const { return _a_appearance.animating(); }
+PeerData *UserpicButton::forkAcceptancePeer() const { return _peer; }
+QRect UserpicButton::forkAcceptancePhotoGeometry() const {
+	return QRect(countPhotoPosition(), QSize(_st.photoSize, _st.photoSize));
+}
 #endif
 
 void UserpicButton::setVideoAllowed(bool allowed) {

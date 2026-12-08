@@ -32,7 +32,8 @@ COMMON = {"fixture_isolated", "network_denied", "stories_hidden", "strict_mute_m
           "stories_fixture_data", "stories_dialogs_hidden", "stories_context_hidden", "stories_profile_hidden",
           "stories_userpic_ring", "stories_self_profile_hidden", "stories_normal_userpic", "stories_live_stream_route"}
 CONTROLS = {"unmuted_attention", "personal_photo_pixels", "actual_stories_widget"}
-NATIVE_CONTROLS = CONTROLS | {"incoming_call_rings", "stories_live_ring_positive", "stories_normal_avatar_positive"}
+NATIVE_CONTROLS = CONTROLS | {"incoming_call_rings", "stories_live_ring_positive",
+                              "stories_normal_avatar_positive", "avatar_initials_oracle"}
 AGGREGATE = {"stories_hidden", "strict_mute", "personal_avatars", "account_isolation", "restart_persistence"}
 MAX_BINARY = 512 * 1024 * 1024
 MAX_JSON = 128 * 1024

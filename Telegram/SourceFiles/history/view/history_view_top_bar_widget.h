@@ -132,6 +132,10 @@ public:
 		int narrowWidth,
 		float64 narrowRatio);
 	void showPeerMenu();
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+	[[nodiscard]] PeerData *forkAcceptancePeer() const;
+	[[nodiscard]] QWidget *forkAcceptanceUserpic() const;
+#endif
 
 protected:
 	void paintEvent(QPaintEvent *e) override;

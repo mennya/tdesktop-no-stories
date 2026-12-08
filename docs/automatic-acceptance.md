@@ -84,7 +84,14 @@ The native fixture is in `SourceFiles/tests/fork_feature_acceptance.cpp` and
 `fork_story_acceptance.cpp`. It creates real
 Test-environment Account/Session objects with synthetic users and peers via the
 existing public Account API. It uses real account-local storage, real data
-providers and actual Qt widgets. The call checks feed synthetic incoming updates
+providers and actual Qt widgets. Avatar checks compare expected initials and
+placement in the actual chat top bar, profile and peer-menu confirmation avatar.
+A native pixel-oracle control must accept a real initials frame and reject both a
+uniform blank image and a deliberately displaced frame. Before restart checks
+recreate any state, they restore ordinary recent-peer metadata and read each
+account's actual image-cache database; contrasting personal/remote photo state
+and cache bytes must remain separate after switching and relaunch.
+The call checks feed synthetic incoming updates
 through the real Calls::Instance/Call/Panel route; guarded test-only observation
 and event seams expose waiting-track/sound decisions and feed ordinary call state
 transitions without connecting a call or requesting a microphone/camera.

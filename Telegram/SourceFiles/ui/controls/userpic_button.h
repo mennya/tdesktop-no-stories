@@ -101,6 +101,8 @@ public:
 	void setVideoAllowed(bool allowed);
 #if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
 	[[nodiscard]] bool forkAcceptanceAnimating() const;
+	[[nodiscard]] PeerData *forkAcceptancePeer() const;
+	[[nodiscard]] QRect forkAcceptancePhotoGeometry() const;
 #endif
 
 	// Role::OpenPhoto

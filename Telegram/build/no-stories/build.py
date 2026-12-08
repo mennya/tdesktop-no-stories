@@ -20,6 +20,7 @@ FORK_FEATURE_FIXTURE_SOURCES = (
     "Telegram/SourceFiles/calls/calls_instance.cpp",
     "Telegram/SourceFiles/dialogs/dialogs_widget.cpp",
     "Telegram/SourceFiles/info/profile/info_profile_top_bar.cpp",
+    "Telegram/SourceFiles/history/view/history_view_top_bar_widget.cpp",
     "Telegram/SourceFiles/ui/controls/userpic_button.cpp",
     "Telegram/SourceFiles/window/notifications_manager.cpp",
 )
