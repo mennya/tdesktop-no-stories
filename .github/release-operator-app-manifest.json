@@ -9,7 +9,7 @@
   },
   "default_permissions": {
     "contents": "write",
-    "actions": "write"
+    "actions": "read"
   },
   "default_events": [],
   "request_oauth_on_install": false

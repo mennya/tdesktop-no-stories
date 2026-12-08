@@ -17,6 +17,7 @@
 #include "main/main_session.h"
 #include "main/main_session_settings.h"
 #include "main/main_strict_mute.h"
+#include "mtproto/mtproto_dc_options.h"
 #include "storage/storage_account.h"
 #include "data/data_session.h"
 #include "data/data_user.h"
@@ -35,6 +36,8 @@
 #include "window/window_peer_menu.h"
 #include "window/notifications_manager.h"
 #include "ui/controls/userpic_button.h"
+#include "ui/effects/animation_value.h"
+#include "ui/effects/animations.h"
 #include "ui/dynamic_thumbnails.h"
 #include "ui/layers/generic_box.h"
 #include "ui/widgets/popup_menu.h"
@@ -53,6 +56,7 @@
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QSaveFile>
+#include <QtCore/QTimer>
 #include <QtGui/QAction>
 #include <QtGui/QPainter>
 #include <QtWidgets/QApplication>
@@ -89,6 +93,16 @@ struct State {
     Ui::PeerUserpicView photoView;
     std::shared_ptr<QImage> lateView;
     std::unique_ptr<Ui::UserpicButton> avatar;
+    std::unique_ptr<Ui::UserpicButton> profileAvatar;
+    std::unique_ptr<QTimer> avatarClock;
+    crl::time avatarChangedAt = 0;
+    bool avatarReady = false;
+    bool providerPersonal = false;
+    bool providerRemovedImmediately = false;
+    bool widgetPersonal = false;
+    bool profilePersonal = false;
+    bool widgetRemoved = false;
+    bool profileRemoved = false;
     std::unique_ptr<QWidget> canvas;
     uint64 anchor = 0;
     crl::time flushStarted = 0;
@@ -219,6 +233,8 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
         Finish(s);
         // Release Qt children before either their parents or application/domain
         // teardown; the static Runner retains its callbacks until process exit.
+        s->avatarClock.reset();
+        s->profileAvatar.reset();
         s->avatar.reset();
         s->menu.reset();
         s->canvas.reset();
@@ -361,7 +377,7 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
         },
     });
     runner->add({
-        .name = u"fork acceptance: actual user-photo provider, Qt painting and widget"_q,
+        .name = u"fork acceptance: actual personal-photo provider and widgets"_q,
         .skipReason = [=] { return Unavailable(s); },
         .then = [=] {
             Photo(s->peerA, true);
@@ -369,39 +385,69 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
             if (!s->photoView.cloud) { Record(s, "personal_avatars", false); return; }
             *s->photoView.cloud = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
             s->photoView.cloud->fill(QColor(251, 3, 197));
-            const auto personal = ContainsMarker(Paint(s->peerA, s->photoView));
-            Control(s, "personal_photo_pixels", personal);
+            s->providerPersonal = ContainsMarker(Paint(s->peerA, s->photoView));
+            Control(s, "personal_photo_pixels", s->providerPersonal);
             s->avatar = std::make_unique<Ui::UserpicButton>(s->canvas.get(), s->peerA, st::defaultUserpicButton);
             s->avatar->show();
-            const auto actualWidget = ContainsMarker(s->avatar->grab().toImage());
+            s->widgetPersonal = ContainsMarker(s->avatar->grab().toImage());
+            const auto controller = Core::App().activePrimaryWindow()->sessionController();
+            s->profileAvatar = std::make_unique<Ui::UserpicButton>(s->canvas.get(), controller, s->peerA,
+                Ui::UserpicButton::Role::OpenPhoto, Ui::UserpicButton::Source::PeerPhoto, st::defaultUserpicButton);
+            s->profileAvatar->show();
+            s->profilePersonal = ContainsMarker(s->profileAvatar->grab().toImage());
+            // Hidden widgets do not necessarily receive compositor frames. Use
+            // the existing harness clock protocol to tick the REAL animation
+            // manager on the event loop; do not disable animation or fake values.
+            s->avatarClock = std::make_unique<QTimer>();
+            QObject::connect(s->avatarClock.get(), &QTimer::timeout, s->canvas.get(), [] {
+                SettlePostponedCalls();
+                Core::App().animationManager().update();
+            });
+            s->avatarClock->start(16);
             s->lateView = s->photoView.cloud;
-            Photo(s->peerA, false); // same-id flag transition, keep a warm image/view
-            QCoreApplication::sendPostedEvents();
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-            const auto removed = !ContainsMarker(Paint(s->peerA, s->photoView));
-            const auto removedWidget = !ContainsMarker(s->avatar->grab().toImage());
-            s->lateView->fill(QColor(251, 3, 197)); // complete an obsolete download
-            const auto lateHidden = !ContainsMarker(Paint(s->peerA, s->photoView));
+            Photo(s->peerA, false);
+            // The real provider must revoke pixels immediately. The widget has
+            // its normal 500ms appearance animation; inspect its settled frame
+            // in the next stage rather than disabling or racing that animation.
+            s->providerRemovedImmediately = !ContainsMarker(Paint(s->peerA, s->photoView));
+            s->avatarChangedAt = crl::now();
+            s->avatarReady = true;
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: settled remote-photo hiding and obsolete completion"_q,
+        .skipReason = [=] { return !s->avatarReady ? u"avatar fixture unavailable"_q : Unavailable(s); },
+        .until = [=] {
+            return crl::now() - s->avatarChangedAt >= 100
+                && !s->avatar->forkAcceptanceAnimating() && !s->profileAvatar->forkAcceptanceAnimating();
+        },
+        .then = [=] {
+            s->widgetRemoved = !ContainsMarker(s->avatar->grab().toImage());
+            s->profileRemoved = !ContainsMarker(s->profileAvatar->grab().toImage());
+            s->lateView->fill(QColor(251, 3, 197));
+            Record(s, "avatar_late_completion", s->providerRemovedImmediately
+                && !ContainsMarker(Paint(s->peerA, s->photoView))
+                && !ContainsMarker(s->avatar->grab().toImage())
+                && !ContainsMarker(s->profileAvatar->grab().toImage()));
             Photo(s->peerA, true);
-            QCoreApplication::sendPostedEvents();
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            s->avatarChangedAt = crl::now();
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: settled personal-photo restoration and account cache isolation"_q,
+        .skipReason = [=] { return !s->avatarReady ? u"avatar fixture unavailable"_q : Unavailable(s); },
+        .until = [=] {
+            return crl::now() - s->avatarChangedAt >= 100
+                && !s->avatar->forkAcceptanceAnimating() && !s->profileAvatar->forkAcceptanceAnimating();
+        },
+        .then = [=] {
+            s->avatarClock->stop();
             const auto restored = ContainsMarker(Paint(s->peerA, s->photoView));
             const auto restoredWidget = ContainsMarker(s->avatar->grab().toImage());
-            Record(s, "personal_avatars", personal && actualWidget && removed && removedWidget && restored && restoredWidget);
-            Record(s, "avatar_late_completion", lateHidden);
-            const auto controller = Core::App().activePrimaryWindow()->sessionController();
-            auto profile = Ui::UserpicButton(s->canvas.get(), controller, s->peerA,
-                Ui::UserpicButton::Role::OpenPhoto, Ui::UserpicButton::Source::PeerPhoto, st::defaultUserpicButton);
-            profile.show();
-            const auto profilePersonal = ContainsMarker(profile.grab().toImage());
-            Photo(s->peerA, false);
-            QCoreApplication::sendPostedEvents();
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-            const auto profileRemote = !ContainsMarker(profile.grab().toImage());
-            Photo(s->peerA, true);
-            QCoreApplication::sendPostedEvents();
-            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-            Record(s, "profile_avatar_pixels", profilePersonal && profileRemote && ContainsMarker(profile.grab().toImage()));
+            const auto restoredProfile = ContainsMarker(s->profileAvatar->grab().toImage());
+            Record(s, "personal_avatars", s->providerPersonal && s->widgetPersonal
+                && s->providerRemovedImmediately && s->widgetRemoved && restored && restoredWidget);
+            Record(s, "profile_avatar_pixels", s->profilePersonal && s->profileRemoved && restoredProfile);
             Photo(s->peerB, false);
             auto other = s->peerB->createUserpicView();
             other.cloud = s->photoView.cloud;
@@ -475,7 +521,7 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
             calls.forkAcceptanceCreateOutgoing(s->peerA);
             call = calls.currentCall();
             const auto outgoingBefore = calls.forkAcceptanceSoundEvents();
-            const auto outgoing = call && call->type() == Calls::Call::Outgoing
+            const auto outgoing = call && call->type() == Calls::Call::Type::Outgoing
                 && !call->incomingNotificationsSuppressed() && calls.hasVisiblePanel(&session);
             if (call) {
                 call->forkAcceptanceInjectState(Calls::Call::ExchangingKeys);

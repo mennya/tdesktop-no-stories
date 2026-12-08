@@ -249,6 +249,10 @@ void UserpicButton::prepare() {
 	}
 }
 
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+bool UserpicButton::forkAcceptanceAnimating() const { return _a_appearance.animating(); }
+#endif
+
 void UserpicButton::setVideoAllowed(bool allowed) {
 	_videoAllowed = allowed;
 }

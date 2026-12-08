@@ -55,7 +55,7 @@ env:
 
 jobs:
   sign:
-    if: github.ref == 'refs/heads/codex/no-stories'
+    if: github.ref == 'refs/heads/codex/no-stories' && (inputs.auto_request_id != '' || (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: tdesktop-fork-updates
@@ -73,6 +73,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify the publication caller before loading the signing key
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_MODE: ${{ inputs.mode }}
+        run: python3 Telegram/build/no-stories/publish_update.py access --mode "$RELEASE_MODE"
       - name: Authorize the recorded automatic staging intent before loading the signing key
         if: inputs.auto_request_id != '' && inputs.mode != 'activate-existing'
         env:
@@ -176,7 +182,7 @@ jobs:
 
   publish:
     needs: [sign, verify-windows]
-    if: github.ref == 'refs/heads/codex/no-stories'
+    if: github.ref == 'refs/heads/codex/no-stories' && (inputs.auto_request_id != '' || (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: tdesktop-fork-updates

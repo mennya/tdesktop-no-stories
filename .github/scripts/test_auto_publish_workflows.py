@@ -6,6 +6,7 @@ execution next to operator credentials or remove the final publication gate.
 """
 
 import ast
+import hmac
 import json
 from pathlib import Path
 import re
@@ -43,6 +44,25 @@ def one_step(text, fragment):
     return matches[0]
 
 
+def scalar_mapping(text, key, indent):
+    """Read one fixed-indentation scalar map; reject duplicates/nested values."""
+    lines = text.splitlines()
+    markers = [i for i, line in enumerate(lines) if line == " " * indent + key + ":"]
+    if len(markers) != 1:
+        raise AssertionError("Expected one scalar map: " + key)
+    result = {}
+    for line in lines[markers[0] + 1:]:
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip()) <= indent:
+            break
+        match = re.fullmatch(" " * (indent + 2) + r"([A-Za-z0-9_-]+): (.+)", line)
+        if not match or match[1] in result:
+            raise AssertionError("Non-scalar or duplicate map entry: " + key)
+        result[match[1]] = match[2]
+    return result
+
+
 def operator_findings(text):
     findings = []
     plan, advance = job(text, "plan"), job(text, "advance")
@@ -60,7 +80,7 @@ def operator_findings(text):
     expected = {"app-id": "${{ vars.TDESKTOP_RELEASE_APP_ID }}",
                 "private-key": "${{ secrets.TDESKTOP_RELEASE_APP_PRIVATE_KEY }}",
                 "owner": "mennya", "repositories": "tdesktop-no-stories",
-                "permission-contents": "write", "permission-actions": "write"}
+                "permission-contents": "write", "permission-actions": "read"}
     actual = dict(re.findall(r"(?m)^          ([a-z-]+): (.+)$", token))
     if actual != expected:
         findings.append("repository_only_token_inputs")
@@ -70,8 +90,89 @@ def operator_findings(text):
         findings.append("no_signing_or_secret_inheritance")
     if "auto_publish_controller.py advance" not in advance:
         findings.append("trusted_controller_only")
+    if scalar_mapping(advance, "permissions", 4) != {"contents": "read", "actions": "write"}:
+        findings.append("ephemeral_dispatch_job_permissions")
+    action_step = one_step(advance, "id: advance\n")
+    action_env = scalar_mapping(action_step, "env", 8)
+    if any(action_env.get(name) != "${{ steps.operator.outputs.token }}" for name in ("GH_TOKEN", "GITHUB_TOKEN")):
+        findings.append("app_only_state_and_git_credentials")
+    if action_env.get("TELEGRAM_PUBLICATION_DISPATCH_TOKEN") != "${{ github.token }}":
+        findings.append("separate_job_dispatch_token")
+    if len(re.findall(r"(?m)^\s+TELEGRAM_PUBLICATION_DISPATCH_TOKEN:", text)) != 1:
+        findings.append("dispatch_token_only_in_advance_step")
+    checkout = one_step(advance, "uses: actions/checkout@")
+    if scalar_mapping(checkout, "with", 8) != {"fetch-depth": "0", "persist-credentials": "false"}:
+        findings.append("no_candidate_checkout_with_operator")
+    probe_step = one_step(advance, "id: probe\n")
+    expected_probe_env = {"GH_TOKEN": "${{ steps.operator.outputs.token }}",
+                          "GITHUB_TOKEN": "${{ steps.operator.outputs.token }}",
+                          "TELEGRAM_OPERATOR_PROBE": "'true'"}
+    if scalar_mapping(probe_step, "env", 8) != expected_probe_env:
+        findings.append("probe_has_only_app_credentials")
+    if "auto_publish_operator_probe.py --output operator-probe.json" not in probe_step:
+        findings.append("fixed_setup_probe_command")
+    if ("!(github.event_name == 'workflow_dispatch' && inputs.probe_operator)" not in plan
+            or "!(github.event_name == 'workflow_dispatch' && inputs.probe_operator)" not in action_step
+            or "github.event_name == 'workflow_dispatch' && inputs.probe_operator" not in probe_step
+            or "vars.TELEGRAM_AUTO_PUBLISH_ENABLED == 'false'" not in advance.split("    steps:", 1)[0]):
+        findings.append("setup_probe_excludes_normal_progression")
+    runnable = [step for step in steps(advance) if re.search(r"(?m)^(?:        |      - )run:", step)]
+    if len(runnable) != 2 or set(runnable) != {action_step, probe_step}:
+        findings.append("only_trusted_controller_and_probe_execute")
+    actions = re.findall(r"(?m)^(?:        |      - )uses: (\S+)\s*$", advance)
+    allowed = {APP_ACTION, "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+               "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"}
+    if set(actions) != allowed or len(actions) != 4:
+        findings.append("only_pinned_trusted_actions_with_operator")
     if "persist-credentials: false" not in plan or "persist-credentials: false" not in advance:
         findings.append("no_checkout_credential_persistence")
+    return findings
+
+
+def dispatch_findings(source):
+    tree = ast.parse(source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args
+             and isinstance(node.args[0], ast.Constant) and node.args[0].value == "AUTO_DISPATCH"]
+    if len(calls) != 1:
+        return ["single_fixed_publisher_dispatch"]
+    call = calls[0]
+    expected_url = "f'https://api.github.com/repos/{REPOSITORY}/actions/workflows/publish-fork-update.yml/dispatches'"
+    assignments = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == "headers" for target in node.targets)
+                   and ast.unparse(node.value) == "publication_dispatch_headers()"
+                   and node.lineno < call.lineno]
+    if (len(call.args) < 5 or ast.unparse(call.args[1]) != expected_url
+            or ast.unparse(call.args[2]) != "headers" or not assignments
+            or not isinstance(call.args[4], ast.Constant) or call.args[4].value != "POST"):
+        return ["fixed_publisher_uses_separate_dispatch_headers"]
+    return []
+
+
+def manual_findings(publisher, helper):
+    findings = []
+    for name in ("sign", "publish"):
+        header = job(publisher, name).split("    steps:", 1)[0]
+        if ("inputs.auto_request_id != '' || (github.actor == github.repository_owner && "
+                "github.triggering_actor == github.repository_owner)" not in header):
+            findings.append(name + "_requires_both_manual_actors")
+    sign = job(publisher, "sign")
+    access = one_step(sign, "publish_update.py access")
+    key = one_step(sign, "secrets.TDESKTOP_UPDATE_SIGNING_KEY")
+    if sign.index(access) >= sign.index(key) or "secrets." in access:
+        findings.append("manual_access_before_signing_key")
+    functions = {node.name: node for node in ast.parse(helper).body if isinstance(node, ast.FunctionDef)}
+    if [ast.unparse(node) for node in functions["prepare"].body[:2]] != [
+            "require_owner_dispatch()", "authorize_automatic('stage')"]:
+        findings.append("prepare_rechecks_manual_and_automatic_identity")
+    publish = functions["publish"]
+    guards = [node for node in publish.body if isinstance(node, ast.Expr)
+              and ast.unparse(node.value) == "require_owner_dispatch()"]
+    writes = [node for node in ast.walk(publish) if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Attribute) and node.func.attr == "run"
+              and node.args and isinstance(node.args[0], ast.List)
+              and [value.value for value in node.args[0].elts[:2] if isinstance(value, ast.Constant)] == ["gh", "release"]]
+    if len(guards) != 1 or not writes or guards[0].lineno >= min(node.lineno for node in writes):
+        findings.append("helper_rechecks_manual_actor_before_release_mutation")
     return findings
 
 
@@ -133,13 +234,39 @@ class WorkflowIsolationTests(unittest.TestCase):
 
     def test_scope_and_execution_mutations_are_rejected(self):
         mutations = [self.controller.replace("repositories: tdesktop-no-stories", "repositories: other"),
-                     self.controller.replace("permission-actions: write", "permission-actions: write\n          permission-workflows: write"),
+                     self.controller.replace("permission-actions: read", "permission-actions: write"),
+                     self.controller.replace("permission-actions: read", "permission-actions: read\n          permission-workflows: write"),
                      self.controller.replace("auto_publish_controller.py advance", "build.py --launch"),
                      self.controller.replace("environment: tdesktop-release-operator", "environment: tdesktop-fork-updates"),
                      self.controller.replace("github.ref == 'refs/heads/codex/no-stories'", "env.PIPELINE == 'production'")]
         for value in mutations:
             with self.subTest(mutation=value[-120:]):
                 self.assertTrue(operator_findings(value))
+
+    def test_dispatch_and_probe_boundary_mutations_are_rejected(self):
+        mutations = [self.controller.replace("TELEGRAM_PUBLICATION_DISPATCH_TOKEN: ${{ github.token }}",
+                                              "TELEGRAM_PUBLICATION_DISPATCH_TOKEN: ${{ steps.operator.outputs.token }}"),
+                     self.controller.replace("TELEGRAM_OPERATOR_PROBE: 'true'",
+                                              "TELEGRAM_OPERATOR_PROBE: 'true'\n          TELEGRAM_PUBLICATION_DISPATCH_TOKEN: ${{ github.token }}"),
+                     self.controller.replace("!(github.event_name == 'workflow_dispatch' && inputs.probe_operator)", "true"),
+                     self.controller.replace("vars.TELEGRAM_AUTO_PUBLISH_ENABLED == 'false'", "true"),
+                     self.controller.replace("fetch-depth: 0", "fetch-depth: 0\n          ref: codex/candidate/untrusted"),
+                     self.controller.replace("persist-credentials: false", "persist-credentials: false\n      - run: python3 candidate/untrusted.py"),
+                     self.controller.replace("persist-credentials: false", "persist-credentials: false\n      - name: Untrusted step\n        run: python3 candidate/untrusted.py"),
+                     self.controller.replace("persist-credentials: false", "persist-credentials: false\n      - uses: untrusted/candidate-action@main")]
+        for index, value in enumerate(mutations):
+            with self.subTest(mutation=index):
+                self.assertTrue(operator_findings(value))
+
+    def test_probe_retains_attempt_bound_receipt_and_does_not_dispatch_publisher(self):
+        probe = one_step(job(self.controller, "advance"), "path: operator-probe.json")
+        self.assertIn("name: operator-probe-${{ github.run_attempt }}", probe)
+        self.assertIn("retention-days: 90", probe)
+        self.assertIn("if-no-files-found: error", probe)
+        source = read(".github/scripts/auto_publish_operator_probe.py")
+        self.assertNotIn("TELEGRAM_PUBLICATION_DISPATCH_TOKEN", source)
+        self.assertNotIn("/dispatches", source)
+        self.assertNotIn("/rerun", source)
 
     def test_app_key_is_absent_from_model_native_and_signer(self):
         for name in (".github/workflows/prepare-codex-agent.yml", ".github/workflows/no-stories-candidate.yml",
@@ -186,7 +313,13 @@ class WorkflowIsolationTests(unittest.TestCase):
         self.assertIn("environment: tdesktop-fork-updates", sign)
         prepare = next(node for node in ast.parse(self.helper).body
                        if isinstance(node, ast.FunctionDef) and node.name == "prepare")
-        self.assertEqual(ast.unparse(prepare.body[0]), "authorize_automatic('stage')")
+        self.assertEqual([ast.unparse(node) for node in prepare.body[:2]],
+                         ["require_owner_dispatch()", "authorize_automatic('stage')"])
+
+    def test_manual_owner_and_triggering_actor_precede_privileged_operations(self):
+        self.assertEqual(manual_findings(self.publisher, self.helper), [])
+        self.assertTrue(manual_findings(self.publisher.replace("github.triggering_actor == github.repository_owner", "true"), self.helper))
+        self.assertTrue(manual_findings(self.publisher, self.helper.replace("    require_owner_dispatch()\n", "")))
 
     def test_activation_reuses_exact_stage_attempt_without_resigning(self):
         restore = one_step(job(self.publisher, "sign"), "publish_update.py staged")
@@ -233,7 +366,7 @@ class WorkflowIsolationTests(unittest.TestCase):
 class AppManifestTests(unittest.TestCase):
     def test_manifest_requests_only_repo_contents_and_actions(self):
         value = json.loads(read(".github/release-operator-app-manifest.json"))
-        self.assertEqual(value["default_permissions"], {"contents": "write", "actions": "write"})
+        self.assertEqual(value["default_permissions"], {"contents": "write", "actions": "read"})
         self.assertIs(value["public"], False)
         self.assertEqual(value["default_events"], [])
         self.assertIs(value["hook_attributes"]["active"], False)
@@ -252,6 +385,102 @@ class AppManifestTests(unittest.TestCase):
         self.assertEqual(value["minimum_age_hours"], 48)
         self.assertEqual((value["activation_timezone"], value["activation_start_hour"], value["activation_end_hour"]),
                          ("Europe/Amsterdam", 3, 6))
+
+
+class DispatchCredentialTests(unittest.TestCase):
+    def headers(self, env):
+        tree = ast.parse(read(".github/scripts/auto_publish_controller.py"))
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "publication_dispatch_headers")
+        namespace = {"os": SimpleNamespace(environ=env), "re": re, "hmac": hmac,
+                     "fail": lambda code: (_ for _ in ()).throw(ValueError(code))}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "<pure-dispatch-headers>", "exec"), namespace)
+        return namespace["publication_dispatch_headers"]()
+
+    def test_only_distinct_ephemeral_token_is_used_for_dispatch(self):
+        result = self.headers({"GH_TOKEN": "dummy-installation", "GITHUB_TOKEN": "dummy-installation",
+                               "TELEGRAM_PUBLICATION_DISPATCH_TOKEN": "dummy-job-token"})
+        self.assertEqual(result["Authorization"], "Bearer dummy-job-token")
+
+    def test_missing_dispatch_token_never_falls_back_to_app(self):
+        with self.assertRaisesRegex(ValueError, "PUBLICATION_DISPATCH_TOKEN_REQUIRED"):
+            self.headers({"GH_TOKEN": "dummy-installation", "GITHUB_TOKEN": "dummy-installation"})
+
+    def test_app_token_as_dispatch_token_is_rejected(self):
+        for key in ("GH_TOKEN", "GITHUB_TOKEN"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "SEPARATE_PUBLICATION_DISPATCH_TOKEN_REQUIRED"):
+                self.headers({key: "dummy-installation", "TELEGRAM_PUBLICATION_DISPATCH_TOKEN": "dummy-installation"})
+
+    def test_actual_controller_has_one_fixed_dispatch_with_separate_headers(self):
+        source = read(".github/scripts/auto_publish_controller.py")
+        self.assertEqual(dispatch_findings(source), [])
+        self.assertTrue(dispatch_findings(source.replace("headers = publication_dispatch_headers()", "headers = watch.gh_headers()")))
+        self.assertTrue(dispatch_findings(source.replace("publish-fork-update.yml/dispatches", "other.yml/dispatches")))
+
+
+class ManualActorTests(unittest.TestCase):
+    """Execute only the pure owner gate, with synthetic context and API data."""
+
+    def setUp(self):
+        self.env = {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_REF": "refs/heads/codex/no-stories",
+                    "GITHUB_WORKFLOW_REF": REPOSITORY + "/.github/workflows/publish-fork-update.yml@refs/heads/codex/no-stories",
+                    "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": "mennya", "GITHUB_TRIGGERING_ACTOR": "mennya",
+                    "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": "a" * 40}
+        self.run = {"id": 123, "run_attempt": 2, "head_sha": "a" * 40, "head_branch": "codex/no-stories",
+                    "event": "workflow_dispatch", "path": ".github/workflows/publish-fork-update.yml",
+                    "repository": {"full_name": REPOSITORY}, "head_repository": {"full_name": REPOSITORY},
+                    "actor": {"login": "mennya"}, "triggering_actor": {"login": "mennya"}}
+        self.lookups = []
+
+    def check(self):
+        tree = ast.parse(read("Telegram/build/no-stories/publish_update.py"))
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ("automatic_identity", "require_owner_dispatch")]
+        def fake_api(path):
+            self.assertEqual(path, "/repos/" + REPOSITORY + "/actions/runs/123")
+            self.lookups.append(path)
+            return self.run
+        namespace = {"os": SimpleNamespace(environ=self.env), "re": re, "REPOSITORY": REPOSITORY,
+                     "UpdateError": ValueError, "api": fake_api}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<pure-manual-owner-gate>", "exec"), namespace)
+        return namespace["require_owner_dispatch"]()
+
+    def test_owner_dispatch_and_owner_rerun_match_authenticated_run(self):
+        self.check()
+        self.assertEqual(len(self.lookups), 1)
+
+    def test_either_nonowner_environment_actor_is_rejected_before_lookup(self):
+        for name in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
+            with self.subTest(name=name):
+                original = self.env[name]
+                self.env[name] = "other-actor"
+                with self.assertRaises(ValueError):
+                    self.check()
+                self.env[name] = original
+        self.assertEqual(self.lookups, [])
+
+    def test_either_authenticated_api_actor_mismatch_is_rejected(self):
+        for name in ("actor", "triggering_actor"):
+            with self.subTest(name=name):
+                original = self.run[name]
+                self.run[name] = {"login": "other-actor"}
+                with self.assertRaises(ValueError):
+                    self.check()
+                self.run[name] = original
+
+    def test_partial_or_malformed_automatic_identity_cannot_enter_manual_lane(self):
+        for identity in ({"AUTO_REQUEST_ID": "b" * 64}, {"AUTO_INTENT_ID": "c" * 32},
+                         {"AUTO_REQUEST_ID": "b" * 64, "AUTO_INTENT_ID": "bad"}):
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                self.env = {**self.env, "AUTO_REQUEST_ID": "", "AUTO_INTENT_ID": "", **identity}
+                self.check()
+        self.assertEqual(self.lookups, [])
+
+    def test_exact_automatic_identity_uses_separate_machine_intent_gate(self):
+        self.env.update(AUTO_REQUEST_ID="b" * 64, AUTO_INTENT_ID="c" * 32, GITHUB_ACTOR="github-actions[bot]",
+                        GITHUB_TRIGGERING_ACTOR="github-actions[bot]")
+        self.check()
+        self.assertEqual(self.lookups, [])
 
 
 class EvidenceBoundaryTests(unittest.TestCase):

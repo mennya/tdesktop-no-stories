@@ -15,6 +15,13 @@ PERSONAL_AVATAR_SOURCES = (
 FORK_FEATURE_FIXTURE_SOURCES = (
     "Telegram/SourceFiles/tests/fork_feature_acceptance.cpp",
     "Telegram/SourceFiles/tests/fork_story_acceptance.cpp",
+    "Telegram/SourceFiles/test/test_scenario.cpp",
+    "Telegram/SourceFiles/calls/calls_call.cpp",
+    "Telegram/SourceFiles/calls/calls_instance.cpp",
+    "Telegram/SourceFiles/dialogs/dialogs_widget.cpp",
+    "Telegram/SourceFiles/info/profile/info_profile_top_bar.cpp",
+    "Telegram/SourceFiles/ui/controls/userpic_button.cpp",
+    "Telegram/SourceFiles/window/notifications_manager.cpp",
 )
 
 

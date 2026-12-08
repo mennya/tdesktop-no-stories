@@ -14,6 +14,12 @@ on:
         type: string
         required: false
 
+      probe_operator:
+        description: Test repository-only operator push and CI without advancing or publishing a release
+        type: boolean
+        default: false
+        required: false
+
 permissions:
   contents: read
   actions: read
@@ -28,6 +34,7 @@ jobs:
       github.repository == 'mennya/tdesktop-no-stories' &&
       github.ref == 'refs/heads/codex/no-stories' &&
       vars.TELEGRAM_AUTO_PUBLISH_ENABLED == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.probe_operator) &&
       (github.event_name != 'workflow_run' ||
        github.event.workflow_run.head_repository.full_name == 'mennya/tdesktop-no-stories')
     runs-on: ubuntu-24.04
@@ -71,13 +78,20 @@ jobs:
 
   advance:
     needs: plan
-    if: needs.plan.outputs.status == 'ready' || needs.plan.outputs.status == 'reconcile'
+    if: >-
+      always() && github.repository == 'mennya/tdesktop-no-stories' &&
+      github.ref == 'refs/heads/codex/no-stories' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.probe_operator && vars.TELEGRAM_AUTO_PUBLISH_ENABLED == 'false') ||
+       needs.plan.outputs.status == 'ready' || needs.plan.outputs.status == 'reconcile')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: tdesktop-release-operator
+    permissions:
+      contents: read
+      actions: write
     outputs:
       request_id: ${{ steps.advance.outputs.request_id }}
-      error: ${{ steps.advance.outputs.error }}
+      error: ${{ steps.advance.outputs.error || steps.probe.outputs.error }}
     env:
       TELEGRAM_AUTO_PUBLISH_ENABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_ENABLED }}
       TELEGRAM_AUTO_PUBLISH_POLICY_SHA256: ${{ vars.TELEGRAM_AUTO_PUBLISH_POLICY_SHA256 }}
@@ -96,12 +110,14 @@ jobs:
           owner: mennya
           repositories: tdesktop-no-stories
           permission-contents: write
-          permission-actions: write
+          permission-actions: read
       - name: Recompute all gates and perform at most one recorded action
         id: advance
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.probe_operator) }}
         env:
           GH_TOKEN: ${{ steps.operator.outputs.token }}
           GITHUB_TOKEN: ${{ steps.operator.outputs.token }}
+          TELEGRAM_PUBLICATION_DISPATCH_TOKEN: ${{ github.token }}
           REQUESTED_WATCH_RUN: ${{ inputs.watch_run }}
           EVENT_WATCH_RUN: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Telegram Release Watch' && github.event.workflow_run.id || '' }}
           EVENT_WATCH_ATTEMPT: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Telegram Release Watch' && github.event.workflow_run.run_attempt || '' }}
@@ -113,6 +129,22 @@ jobs:
             args+=(--watch-run "$REQUESTED_WATCH_RUN")
           fi
           python3 .github/scripts/auto_publish_controller.py advance "${args[@]}" --output auto-result.json
+      - name: Prove the repository-only operator push triggers real admission
+        id: probe
+        if: github.event_name == 'workflow_dispatch' && inputs.probe_operator
+        env:
+          GH_TOKEN: ${{ steps.operator.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.operator.outputs.token }}
+          TELEGRAM_OPERATOR_PROBE: 'true'
+        run: python3 .github/scripts/auto_publish_operator_probe.py --output operator-probe.json
+      - name: Retain the operator probe evidence
+        if: always() && hashFiles('operator-probe.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: operator-probe-${{ github.run_attempt }}
+          path: operator-probe.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Retain controller action receipt
         if: always() && hashFiles('auto-result.json') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -143,7 +175,7 @@ jobs:
           PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
           TELEGRAM_AUTO_PUBLISH_ENABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_ENABLED }}
           TELEGRAM_AUTO_PUBLISH_POLICY_SHA256: ${{ vars.TELEGRAM_AUTO_PUBLISH_POLICY_SHA256 }}
-          FAILURE_CODE: ${{ needs.advance.outputs.error || needs.plan.outputs.error || 'CONTROLLER_FAILED' }}
+          FAILURE_CODE: ${{ needs.advance.outputs.error || needs.plan.outputs.error || (github.event_name == 'workflow_dispatch' && inputs.probe_operator && 'OPERATOR_PROBE_FAILED') || 'CONTROLLER_FAILED' }}
           REQUEST_ID: ${{ needs.advance.outputs.request_id || needs.plan.outputs.request_id }}
         run: |
           args=(--code "$FAILURE_CODE")

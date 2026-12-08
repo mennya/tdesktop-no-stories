@@ -54,6 +54,23 @@ one recorded state action and never runs a model, candidate binary or native
 test. Native/GUI acceptance runs on isolated hosted verification runners with
 public test configuration and no operator or signing key.
 
+Register the App with repository Contents write and Actions read. Both its
+registration and minted token must have this ceiling: downscoping a token does
+not remove the App's ability to mint a broader token. The App reads Actions
+evidence and writes source/state/retained fixtures, but cannot dispatch or rerun
+a workflow. In particular, it cannot rerun a historical publisher that predates
+the current authorization checks.
+
+Only the trusted advance step receives the job's separate, ephemeral Actions
+write GITHUB_TOKEN as TELEGRAM_PUBLICATION_DISPATCH_TOKEN. The controller uses
+it only for the fixed publish-fork-update.yml dispatch after recording the exact
+request and intent; it never falls back to the App token. GH_TOKEN and
+GITHUB_TOKEN in that step remain the Contents write / Actions read App token for
+the other operations. The setup probe step receives no dispatch token. Neither
+credential is passed to model or native verification jobs.
+The fixed-workflow restriction is enforced by trusted controller code; GitHub's
+Actions write permission itself is broader than that one dispatch endpoint.
+
 The existing tdesktop-fork-updates signing environment stays separate. Automatic
 staging authorization runs before the signing-key step, and the signing helper
 checks again before reading the key. Activation reuses the exact staged run and
@@ -62,11 +79,26 @@ compares the complete staged draft asset digest set, checks the actual copied
 signed directory and re-authorizes immediately before the release becomes
 public/latest.
 
+The legacy manual publisher requires both github.actor and
+github.triggering_actor to be the repository owner before its signing or
+publication job can run. A keyless access step and the publication helper also
+authenticate that owner dispatch against the actual run. Automatic calls use
+the exact machine request/intent instead. Checking both actors matters because
+a rerun keeps the original actor's privileges and source/ref.
+
+These are boundaries between jobs and credential purposes, not independent
+authorization by two agents or two names. Repository workflow/controller code,
+the privileged service and its runner remain trusted. An environment name is
+not a separate sandbox, and these checks do not protect against a malicious
+owner or a compromised privileged runner. No new signing environment, key
+migration or per-release approval is introduced.
+
 The current App token action is pinned to
 actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349.
 Its actual v2 action schema supports app-id, private-key, owner, repositories,
-permission-contents and permission-actions. Default skip-token-revoke is false;
-the post action revokes the token. Do not select all repositories by omitting the
+permission-contents: write and permission-actions: read. Default
+skip-token-revoke is false; the post action revokes the token. Do not select all
+repositories by omitting the
 explicit repository input or grant additional token permissions.
 
 GitHub's automatic GITHUB_TOKEN does not start push workflows when it pushes a
@@ -89,7 +121,9 @@ restrictions are separate owner-controlled setup steps.
    delivery is disabled, with no subscribed events and no OAuth-on-install flow.
    The manifest is not a hosted registration/callback service; do not send a
    registration code or generated key to the repository URL.
-2. Grant only repository Contents: read and write and Actions: read and write.
+2. Grant only repository Contents: read and write and Actions: read-only at App
+   registration. Confirm that the installed App also has no Actions write grant;
+   changing only the workflow token inputs is insufficient.
    GitHub supplies its mandatory Metadata read permission. Grant no Workflows,
    Administration, Secrets, Environments, organization/account permissions or
    branch-protection bypass. Install with Only selected repositories and select
@@ -115,19 +149,47 @@ restrictions are separate owner-controlled setup steps.
    It is auto_publish_policy.policy_digest(), not the raw JSON file's SHA256.
    Canonical validation binds policy meaning, not indentation. An adopted policy
    change needs review and a new pinned digest; do not auto-update the variable.
-6. Set TELEGRAM_AUTO_PUBLISH_ENABLED=false initially. Keep existing signing
+6. Set TELEGRAM_AUTO_PUBLISH_ENABLED=false initially; an unset value does not
+   qualify for the setup probe. Keep existing signing
    credentials in tdesktop-fork-updates, with its existing release-ref restriction.
    Provisioning the App does not grant authority to rotate keys or weaken those
    settings. The App itself needs no access to read or manage repository secrets.
-7. Verify installation scope, the two permission grants, environment branch
+7. Verify installation scope, the two App permission grants, environment branch
    restriction, current protected source, semantic digest and all exact native
-   receipts before a separately recorded enable action. Do not print secret
-   values while checking their presence. A configured key alone is not validation.
+   receipts before a separately recorded enable action. Run the setup probe below
+   while the flag remains false. Do not print secret values while checking their
+   presence. A configured key alone is not validation.
 
 The manifest flow can generate credentials while registering an App. If that
 flow is used rather than the manual settings UI, its private callback/code
 exchange must be arranged separately; this repository supplies no callback
 endpoint. No such flow is executed by these files or tests.
+
+## Setup-only operator probe
+
+After the reviewed workflow is on codex/no-stories and the owner has provisioned
+the narrowly scoped App, explicitly dispatch Automatic fork publication on that
+branch with probe_operator=true and TELEGRAM_AUTO_PUBLISH_ENABLED=false. This
+selects the probe instead of the normal plan/advance path. It does not enable
+automatic publication, promote a source, load a signing key or dispatch a
+publisher.
+
+The probe verifies that its installation token exposes only the target
+repository. It creates codex/candidate/operator-probe-<run-id> from the exact
+protected source, adding only one fixed Markdown document under
+docs/operator-probes/. It constructs Git objects without checking out or
+executing candidate code. The resulting real App-authenticated ref creation
+must trigger the existing push CI and pass that exact source-bound admission.
+This documentation-only probe does not establish full native, package, signing
+or publication acceptance.
+
+The CI wait is capped at twelve minutes. A pending result, even if a run was
+created, is not successful admission or permission to enable the flow. Retain
+operator-probe-<attempt>/operator-probe.json with the source, probe SHA, observed
+CI and cleanup state. On success, cleanup deletes only that run's disposable
+branch using an atomic exact-SHA lease and verifies its absence. Pending,
+changed or uncertain state retains the receipt and branch for read-only
+reconciliation; do not blindly repeat the probe or delete a changed branch.
 
 ## Night activation, failures and reconciliation
 
@@ -162,7 +224,8 @@ Updates outside this narrow class follow the ordinary explicit review process.
 
 ## Verification and official references
 
-test_auto_publish_workflows.py checks credential/job boundaries, real push/full
+test_auto_publish_workflows.py checks App registration and token scope, separate
+dispatch credentials, setup-probe isolation, both manual actors, real push/full
 package wiring, pre-key authorization, final helper gates and immutable artifact
 contracts without a token, network, model or native process. Policy/controller
 and native-driver tests cover their own semantics. Passing local contracts is
@@ -171,5 +234,7 @@ remain mandatory before publication.
 
 - [Pinned token-action schema](https://github.com/actions/create-github-app-token/blob/fee1f7d63c2ff003460e3d139729b119787bc349/action.yml).
 - [GitHub App manifest fields](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest).
-- [GITHUB_TOKEN event recursion restrictions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/automatic-token-authentication).
+- [GITHUB_TOKEN lifetime, scope and event restrictions](https://docs.github.com/en/actions/concepts/security/github_token).
+- [Rerun actor privileges and original source/ref](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+- [Dispatch permission requirements](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) and [rerun permission requirements](https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-workflow).
 - [Environment deployment branch restrictions](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags).

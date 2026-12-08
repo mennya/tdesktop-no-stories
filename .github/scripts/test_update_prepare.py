@@ -377,6 +377,15 @@ class GitFixtureTests(unittest.TestCase):
         with self.assertRaises(prepare.PolicyError):
             self.inspect(head, [".github/workflows/no-stories-windows.yml", "Telegram/SourceFiles/upstream.cpp"])
 
+    def test_model_cannot_edit_either_native_feature_fixture(self):
+        for path in ("Telegram/SourceFiles/tests/fork_feature_acceptance.cpp",
+                     "Telegram/SourceFiles/tests/fork_story_acceptance.cpp",
+                     "Telegram/SourceFiles/test/test_scenario.cpp"):
+            with self.subTest(path=path), self.assertRaisesRegex(prepare.PolicyError, "UPDATE_TRUST_PATH"):
+                prepare._require_non_control_path(path)
+        self.assertEqual(prepare._require_non_control_path("Telegram/SourceFiles/ui/widget.cpp"),
+                         "Telegram/SourceFiles/ui/widget.cpp")
+
     def test_actual_admission_and_trust_root_changes_are_rejected(self):
         for path in ("Telegram/build/no-stories/ci.py", "Telegram/Resources/no-stories/update/public-key.pem"):
             with self.subTest(path=path):

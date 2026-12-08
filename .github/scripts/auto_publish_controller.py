@@ -12,6 +12,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -85,6 +86,25 @@ def require_context(env, config):
     if not re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", "")):
         fail("CONTROLLER_RUN_ID_INVALID")
     return True
+
+
+def publication_dispatch_headers():
+    """Use only the separate ephemeral workflow token for the fixed dispatch.
+
+    The installation token remains contents-write/actions-read. It must not be
+    used as a fallback dispatch/rerun credential, including bad workflow wiring.
+    No credential value is returned in a receipt, diagnostic, or command line.
+    """
+    token = os.environ.get("TELEGRAM_PUBLICATION_DISPATCH_TOKEN", "")
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,2048}", token):
+        fail("PUBLICATION_DISPATCH_TOKEN_REQUIRED")
+    for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        installation = os.environ.get(name, "")
+        if installation and hmac.compare_digest(token.encode(), installation.encode()):
+            fail("SEPARATE_PUBLICATION_DISPATCH_TOKEN_REQUIRED")
+    return {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "Telegram-Publication-Controller", "Content-Type": "application/json",
+            "Authorization": "Bearer " + token}
 
 
 def ledger(state, config):
@@ -856,15 +876,19 @@ class GitHubBackend:
             return {"action": action, "effect": "accepted"}
         if action not in ("stage", "activate"):
             fail("ACTION_INVALID")
+        intent = record.get("intent")
+        if not isinstance(intent, dict) or intent.get("action") != action or intent.get("status") != "pending":
+            fail("PUBLICATION_DISPATCH_INTENT_REQUIRED")
         mode = "stage" if action == "stage" else "activate-existing"
         production = record["evidence"]["production_identity"]
         inputs = {"source_run": str(production["run_id"]), "source_commit": request["head_sha"],
                   "fork_build": str(production["fork_build"]), "mode": mode, "auto_request_id": record["request_id"],
                   "auto_intent_id": record["intent"]["id"], "staged_run": str(record.get("stage_run") or ""),
                   "staged_attempt": str(record.get("stage_attempt") or "")}
+        headers = publication_dispatch_headers()
         try:
             self.http.request("AUTO_DISPATCH", f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/publish-fork-update.yml/dispatches",
-                              {**watch.gh_headers(), "Content-Type": "application/json"},
+                              headers,
                               json.dumps({"ref": RELEASE_BRANCH, "inputs": inputs}).encode(), "POST", limit=4096)
         except watch.WatchError:
             fail("PUBLISH_DISPATCH_OUTCOME_UNKNOWN", uncertain=True)

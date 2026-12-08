@@ -502,14 +502,21 @@ class BackendIntegrationTests(unittest.TestCase):
 
             class Transport:
                 def json(transport, service, url, headers, payload, method):
+                    self.assertEqual(headers.get("Authorization"), "Bearer fixture-app-token")
                     release_fixtures[payload["tag_name"]] = {"id": len(release_fixtures) + 1, **payload, "assets": []}
                     return release_fixtures[payload["tag_name"]], {}
                 def request(transport, service, url, headers=None, data=None, method="GET", limit=None):
                     if "uploads.github.com" in url:
+                        self.assertEqual(headers.get("Authorization"), "Bearer fixture-app-token")
                         release_id = int(url.split("/releases/")[1].split("/")[0])
                         selected = next(r for r in release_fixtures.values() if r["id"] == release_id)
                         selected["assets"].append({"name": url.split("?name=")[1], "id": 1, "size": len(data), "state": "uploaded", "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
                         return b"{}", {}
+                    self.assertEqual(url, f"https://api.github.com/repos/{controller.REPOSITORY}/actions/workflows/publish-fork-update.yml/dispatches")
+                    self.assertEqual(method, "POST")
+                    self.assertEqual(headers.get("Authorization"), "Bearer fixture-dispatch-token")
+                    self.assertNotIn("fixture-app-token", json.dumps(headers))
+                    self.assertEqual(json.loads(data)["ref"], controller.RELEASE_BRANCH)
                     inputs = json.loads(data)["inputs"]
                     number = 200 + len([r for r in all_runs.values() if r["path"] == controller.PUBLISH_WORKFLOW])
                     title = f"Auto fork update {inputs['auto_request_id']} {inputs['auto_intent_id']} {inputs['mode']}"
@@ -539,8 +546,12 @@ class BackendIntegrationTests(unittest.TestCase):
             real.http = Transport()
             resolver = lambda tag, published_at: state["old"] if tag == state["old_tag"] else state["new"]
             agent = controller.Controller(store, real, config, clock=lambda: policy._time(NOW), controller_run="500")
+            fixture_environment = controller.preparation._git_env()
+            fixture_environment.update(GITHUB_TOKEN="fixture-app-token", GH_TOKEN="fixture-app-token",
+                                       TELEGRAM_PUBLICATION_DISPATCH_TOKEN="fixture-dispatch-token")
             with mock.patch.object(controller, "ROOT", history.repo), mock.patch.object(watch, "Store", return_value=store), \
-                 mock.patch.object(watch, "gh_headers", return_value={}), \
+                 mock.patch.object(controller.os, "environ", fixture_environment), \
+                 mock.patch.object(watch, "gh_headers", return_value={"Authorization": "Bearer fixture-app-token"}), \
                  mock.patch.object(controller.preparation, "_git", side_effect=git), \
                  mock.patch.object(controller.preparation, "resolve_upstream", side_effect=resolver), \
                  mock.patch.object(policy, "activation_window_allowed", return_value=True):
@@ -604,6 +615,70 @@ class BackendIntegrationTests(unittest.TestCase):
         report["negative_controls"].pop("unmuted_attention")
         with self.assertRaisesRegex(controller.ControllerError, "NEGATIVE_CONTROLS"):
             controller.validate_features(report, {"head_sha": "a" * 40}, run)
+
+
+class DispatchCredentialTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = controller.GitHubBackend.__new__(controller.GitHubBackend)
+        self.backend.http = mock.Mock()
+        self.record = {"request": {"head_sha": "a" * 40}, "request_id": "b" * 64,
+                       "intent": {"id": "c" * 32, "action": "stage", "status": "pending"},
+                       "evidence": {"production_identity": {"run_id": 51001, "fork_build": 51011}},
+                       "stage_run": 99001, "stage_attempt": 1}
+        self.environment = {"GITHUB_TOKEN": "fixture-app-token", "GH_TOKEN": "fixture-app-token",
+                            "TELEGRAM_PUBLICATION_DISPATCH_TOKEN": "fixture-dispatch-token"}
+
+    def test_fixed_dispatch_uses_only_distinct_workflow_token_and_never_records_it(self):
+        for action, mode in (("stage", "stage"), ("activate", "activate-existing")):
+            self.backend.http.reset_mock()
+            self.record["intent"]["action"] = action
+            before = copy.deepcopy(self.record)
+            with mock.patch.object(controller.os, "environ", self.environment), \
+                 mock.patch.object(watch, "gh_headers", side_effect=AssertionError("Dispatch must not request App headers")):
+                result = self.backend.execute(action, self.record)
+            args = self.backend.http.request.call_args.args
+            self.assertEqual(args[0], "AUTO_DISPATCH")
+            self.assertEqual(args[1], f"https://api.github.com/repos/{controller.REPOSITORY}/actions/workflows/publish-fork-update.yml/dispatches")
+            self.assertEqual(args[2]["Authorization"], "Bearer fixture-dispatch-token")
+            self.assertNotIn("fixture-app-token", json.dumps(args[2]))
+            payload = json.loads(args[3])
+            self.assertEqual(payload["ref"], controller.RELEASE_BRANCH)
+            self.assertEqual(payload["inputs"]["mode"], mode)
+            self.assertEqual(payload["inputs"]["auto_request_id"], self.record["request_id"])
+            self.assertEqual(payload["inputs"]["auto_intent_id"], self.record["intent"]["id"])
+            self.assertEqual(args[4], "POST")
+            self.assertEqual(self.record, before)
+            self.assertNotIn("fixture-dispatch-token", json.dumps(self.record) + json.dumps(result))
+
+    def test_missing_same_or_malformed_dispatch_token_blocks_post_without_app_fallback(self):
+        for value in (None, "fixture-app-token", "", "bad\nheader"):
+            self.backend.http.reset_mock()
+            environment = dict(self.environment)
+            if value is None:
+                environment.pop("TELEGRAM_PUBLICATION_DISPATCH_TOKEN")
+            else:
+                environment["TELEGRAM_PUBLICATION_DISPATCH_TOKEN"] = value
+            with self.subTest(value=value), mock.patch.object(controller.os, "environ", environment):
+                with self.assertRaises(controller.ControllerError):
+                    self.backend.execute("stage", self.record)
+            self.backend.http.request.assert_not_called()
+            self.backend.http.json.assert_not_called()
+
+    def test_dispatch_requires_matching_pending_ledger_intent(self):
+        for field, value in (("action", "activate"), ("status", "confirmed")):
+            record = copy.deepcopy(self.record)
+            record["intent"][field] = value
+            with self.subTest(field=field), mock.patch.object(controller.os, "environ", self.environment):
+                with self.assertRaisesRegex(controller.ControllerError, "PUBLICATION_DISPATCH_INTENT_REQUIRED"):
+                    self.backend.execute("stage", record)
+            self.backend.http.request.assert_not_called()
+
+    def test_other_api_calls_continue_to_use_installation_token(self):
+        self.backend.http.json.return_value = ({"ok": True}, {})
+        with mock.patch.object(controller.os, "environ", self.environment):
+            self.assertEqual(self.backend.api(f"repos/{controller.REPOSITORY}/actions/runs/1"), {"ok": True})
+        self.assertEqual(self.backend.http.json.call_args.args[2]["Authorization"], "Bearer fixture-app-token")
+        self.assertNotIn("fixture-dispatch-token", str(self.backend.http.json.call_args))
 
 
 if __name__ == "__main__":

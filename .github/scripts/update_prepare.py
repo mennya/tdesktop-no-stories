@@ -283,7 +283,7 @@ def _require_non_control_path(path):
                      ".env", ".netrc", ".npmrc", ".pypirc", "auth.json"}:
         raise PolicyError("POLICY_PATH_REQUIRES_OWNER_REVIEW")
     if (lower.startswith(("telegram/build/no-stories/", "telegram/resources/no-stories/update/", "telegram/sourcefiles/updater/",
-                          "telegram/sourcefiles/test/", "telegram/sourcefiles/tests/fork_feature_acceptance."))
+                          "telegram/sourcefiles/test/", "telegram/sourcefiles/tests/"))
             or "fork_update" in lower or "signing" in lower or "private_key" in lower):
         raise PolicyError("UPDATE_TRUST_PATH_REQUIRES_OWNER_REVIEW")
     return path

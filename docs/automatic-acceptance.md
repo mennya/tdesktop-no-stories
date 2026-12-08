@@ -61,17 +61,17 @@ The following actual Qt/application behavior is required. Test data must be
 synthetic, with isolated account storage and no production account, private chat,
 real message, phone login or server mutation.
 
-| Area | Required behavior with actual production components | Current evidence |
+| Area | Required behavior with actual production components | Implementation and required proof |
 | --- | --- | --- |
-| Stories | A synthetic account with story data has no story strip, add-story control, story avatar ring or story context entry in dialogs/profile/menu; normal avatar and live-stream actions still work. | A full-application fork scenario now reuses the actual test harness; hosted compilation/runtime and its complete story/profile/menu/ring matrix are still pending. The separate `test_stories_content` only tests upstream ordering. |
-| Strict mute | Toggle through the real menu; new incoming synthetic message/mention/reaction/call produces no toast, sound, badge or reorder. Raw unread state remains unchanged; unmuting restores normal attention. | The new native scenario drives the real menu/confirmation, unread projection, order and notification scheduler; actual Call/Panel integration has been added. Hosted execution and remaining mention coverage are pending. |
-| Avatars | Actual chat/profile/menu widgets show initials for a person's remote photo and show an explicit personal photo; same-ID replace/remove, late download and warm-cache transitions do not leak old pixels. Exempt self/bot/service/group photos still render. | The new native scenario uses actual UserData/PeerData, QImage painting and UserpicButton pixels, with exemptions and cache transitions. Hosted execution and complete profile/menu coverage are pending. |
-| Account isolation | Two synthetic accounts with the same peer ID keep strict-mute settings and personal-photo/cache state separate; switching accounts and restarting preserves each account's own policy, with no cross-account pixels or settings. | The new native scenario creates two real Test-environment Accounts/Sessions and uses actual Storage::Account; a second process checks stored policies. Hosted execution is pending. |
+| Stories | A synthetic account with story data has no story strip, add-story control, story avatar ring or story context entry in dialogs/profile/menu; normal avatar and live-stream actions still work. | Real MTP Stories/GroupCall data, Dialogs/Profile/menu controls, raster outlines and Qt click routes. Require the complete exact-run native receipt; upstream story-ordering tests are separate. |
+| Strict mute | Toggle through the real menu; new incoming synthetic message/mention/reaction/call produces no toast, sound, badge or reorder. Raw unread state remains unchanged; unmuting restores normal attention. | Real menu/confirmation, unread/mention providers, ordering, notification scheduler, Calls::Instance/Call/Panel and waiting-track/sound decisions. Require all native checks and positive controls. |
+| Avatars | Actual chat/profile/menu widgets show initials for a person's remote photo and show an explicit personal photo; same-ID replace/remove, late download and warm-cache transitions do not leak old pixels. Exempt self/bot/service/group photos still render. | Actual PeerData/UserData providers, Qt painting and controller-backed UserpicButton roles, exemptions, obsolete-completion and cross-account poisoned-cache checks. Source/model checks cannot replace the executed pixel assertions. |
+| Account isolation | Two synthetic accounts with the same peer ID keep strict-mute settings and personal-photo/cache state separate; switching accounts and restarting preserves each account's own policy, with no cross-account pixels or settings. | Two real Test-environment Accounts/Sessions and Storage::Account; a second process must observe stored policies. Require seed, restart and forced-failure rejection evidence. |
 
 The current full Release build and isolated package startup remain useful separate
 gates. They cannot fill these feature rows.
 
-### Current implementation and remaining acceptance
+### Native implementation and acceptance contract
 
 The existing integration harness lives in `Telegram/SourceFiles/test/` (singular).
 It already has application startup hooks, a Runner, real Qt widget discovery,
@@ -80,7 +80,8 @@ The fork's conditional scenario reuses these facilities; no second application
 startup hook or miniature replacement widget was introduced. The ordinary
 `test_scenario.cpp` remains a no-op unless the fork feature option is enabled.
 
-The POC is in `SourceFiles/tests/fork_feature_acceptance.cpp`. It creates real
+The native fixture is in `SourceFiles/tests/fork_feature_acceptance.cpp` and
+`fork_story_acceptance.cpp`. It creates real
 Test-environment Account/Session objects with synthetic users and peers via the
 existing public Account API. It uses real account-local storage, real data
 providers and actual Qt widgets. The call checks feed synthetic incoming updates
@@ -120,11 +121,14 @@ CLI in the trusted Windows verification job:
 python Telegram/build/no-stories/check_feature_acceptance.py --executable out/Release/Telegram.exe --expected-commit FULL40 --output feature-evidence/fork-feature-acceptance.json --launch
 ```
 
-This remains a POC pending actual hosted compilation and execution. All wide
-mandatory rows above retain their requirements. In particular, actual story data,
-profile/menu/ring/add-story behavior and mention/call/avatar variants must be
-covered by genuine executed native checks, rather than silently inferred from a
-narrower control. Queue suppression alone does not establish acoustic measurements
-or Windows toast rendering. Controller unit tests do not establish native GUI
-success. Automatic publication remains fail closed until every required feature
-and compatibility gate passes for the exact candidate.
+Source presence never establishes acceptance. Every mandatory row above must
+pass genuine hosted compilation and execution for the exact candidate. The
+receipt must include actual story data, profile/menu/ring/add-story behavior,
+mention/call/avatar variants and account restart; a narrower control cannot
+silently stand in for the whole matrix. Native checks observe real component
+state, pixels and side-effect decisions. They do not measure acoustic output,
+record Windows toast rendering, connect a real call, request a microphone/camera
+or establish live media playback. No production account or server behavior is
+claimed. Automatic publication remains fail closed until every required feature
+and compatibility gate passes for the exact source. The Actions receipts, rather
+than this document or a controller unit-test result, establish that outcome.

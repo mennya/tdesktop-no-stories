@@ -139,15 +139,15 @@ class StrictMuteSelectionTests(ObjectSelectionTests):
 
 
 class ForkFeatureFixtureSelectionTests(unittest.TestCase):
-    def test_exact_release_fixtures_are_selected_before_the_whole_app(self):
+    def test_exact_release_fixtures_and_seams_are_selected_before_the_whole_app(self):
         build = PureWindowsPath("C:/fixture/out")
         entries = [{"directory": str(build), "file": str(build.parent / source),
             "output": f"CMakeFiles/Telegram.dir/Release/fixture{index}.obj"}
             for index, source in enumerate(FORK_FEATURE_FIXTURE_SOURCES)]
         entries.append({"directory": str(build), "file": "C:/fixture/Telegram/SourceFiles/unrelated.cpp",
             "output": "CMakeFiles/Telegram.dir/Release/unrelated.obj"})
-        self.assertEqual(fork_feature_fixture_targets(entries, build), [e["output"] for e in entries[:2]])
-        for missing in range(2):
+        self.assertEqual(fork_feature_fixture_targets(entries, build), [e["output"] for e in entries[:-1]])
+        for missing in (0, len(FORK_FEATURE_FIXTURE_SOURCES) - 1):
             with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "found 0"):
                 fork_feature_fixture_targets([e for i, e in enumerate(entries) if i != missing], build)
 

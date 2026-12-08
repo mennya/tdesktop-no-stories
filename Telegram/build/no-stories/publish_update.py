@@ -183,6 +183,7 @@ def emit_outputs(values):
 
 
 def prepare(args):
+    require_owner_dispatch()
     authorize_automatic("stage")
     run = source_run(args.run, args.commit)
     root = Path(__file__).resolve().parents[3]
@@ -229,6 +230,68 @@ def automatic_identity():
     return request_id, intent_id
 
 
+def require_owner_dispatch():
+    """The legacy manual lane belongs to the authenticated repository owner."""
+    if automatic_identity() is not None:
+        return
+    owner = REPOSITORY.split("/", 1)[0]
+    current, head = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_SHA", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if (os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
+            or os.environ.get("GITHUB_REF") != "refs/heads/codex/no-stories"
+            or os.environ.get("GITHUB_WORKFLOW_REF") != REPOSITORY + "/.github/workflows/publish-fork-update.yml@refs/heads/codex/no-stories"
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.environ.get("GITHUB_ACTOR", "").casefold() != owner
+            or os.environ.get("GITHUB_TRIGGERING_ACTOR", "").casefold() != owner
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", current)
+            or not re.fullmatch(r"[1-9][0-9]?", attempt) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        raise UpdateError("Manual publication requires an exact owner dispatch and owner triggering actor.")
+    run = api(f"/repos/{REPOSITORY}/actions/runs/{current}")
+    if not isinstance(run, dict):
+        raise UpdateError("Authenticated manual publication run metadata is unavailable.")
+    def field(name, key):
+        value = run.get(name)
+        return value.get(key) if isinstance(value, dict) else None
+    def actor(name):
+        value = field(name, "login")
+        return value.casefold() if isinstance(value, str) else ""
+    if (str(run.get("id")) != current or str(run.get("run_attempt")) != attempt
+            or run.get("head_sha") != head or run.get("head_branch") != "codex/no-stories"
+            or run.get("event") != "workflow_dispatch" or run.get("path") != ".github/workflows/publish-fork-update.yml"
+            or field("repository", "full_name") != REPOSITORY
+            or field("head_repository", "full_name") != REPOSITORY
+            or actor("actor") != owner or actor("triggering_actor") != owner):
+        raise UpdateError("Authenticated manual publication actor or run identity did not match the owner.")
+
+
+def access(args):
+    identity = automatic_identity()
+    if identity is not None and args.mode == "publish":
+        raise UpdateError("Automatic publication must use the recorded staged activation lane.")
+    if identity is None and args.mode == "activate-existing":
+        raise UpdateError("Staged activation requires a recorded automatic intent.")
+    require_owner_dispatch()
+    print(json.dumps({"manual_owner_verified": identity is None,
+                      "automatic_intent_preflight_required": identity is not None,
+                      "publication_allowed": False}))
+
+
+def control_child_environment(*, authenticated):
+    # The signer repeats admission with a key in its own environment. The
+    # metadata controller must not inherit that key, build API credentials or
+    # unrelated secrets. Receipt emission does not need a GitHub token either.
+    allowed = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+               "HOME", "USERPROFILE", "LANG", "LC_ALL", "CI", "RUNNER_ENVIRONMENT", "RUNNER_OS",
+               "RUNNER_TEMP", "RUNNER_ARCH", "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_REF",
+               "GITHUB_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_WORKFLOW_SHA", "GITHUB_EVENT_NAME",
+               "GITHUB_EVENT_PATH", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_RUN_NUMBER",
+               "GITHUB_WORKFLOW", "GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY",
+               "TELEGRAM_AUTO_PUBLISH_ENABLED", "TELEGRAM_AUTO_PUBLISH_POLICY_SHA256"}
+    if authenticated:
+        allowed.update({"GH_TOKEN", "GITHUB_TOKEN"})
+    return {k: v for k, v in os.environ.items() if k.upper() in allowed}
+
+
 def authorize_automatic(phase, directory=None):
     identity = automatic_identity()
     if identity is None:
@@ -240,7 +303,8 @@ def authorize_automatic(phase, directory=None):
                "--phase", phase, "--output", str(output)]
     if directory is not None:
         command.extend(["--signed-directory", str(directory)])
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL,
+                   env=control_child_environment(authenticated=True))
     result = json.loads(output.read_text(encoding="utf-8"))
     key = "staging_allowed" if phase == "stage" else "publication_allowed"
     if result.get("auto_request_id") != identity[0] or result.get("auto_intent_id") != identity[1]:
@@ -282,7 +346,8 @@ def automatic_result(args, status):
     subprocess.run([sys.executable, str(root / ".github/scripts/auto_publish_evidence.py"),
                     "result", "--directory", str(args.directory), "--request-id", identity[0],
                     "--intent-id", identity[1], "--source-commit", args.commit, "--status", status,
-                    "--output", "auto-publication-result.json"], check=True, stdout=subprocess.DEVNULL)
+                    "--output", "auto-publication-result.json"], check=True, stdout=subprocess.DEVNULL,
+                   env=control_child_environment(authenticated=False))
 
 
 def require_native_job():
@@ -309,6 +374,7 @@ def publish(args):
         raise UpdateError("Activating staged bytes requires an automatic release intent.")
     if identity is not None and args.mode == "publish":
         raise UpdateError("Automatic activation must reuse the exact previously staged signed bytes.")
+    require_owner_dispatch()
     require_native_job()
     verify_artifact_checksums(args.directory)
     report = json.loads((args.directory / "signing-report.json").read_text())
@@ -395,6 +461,8 @@ def publish(args):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    access_command = commands.add_parser("access")
+    access_command.add_argument("--mode", choices=("stage", "publish", "activate-existing"), required=True)
     for name in ("prepare", "verifier", "publish", "staged"):
         command = commands.add_parser(name)
         command.add_argument("--run", required=True)
@@ -413,7 +481,7 @@ def main():
             command.add_argument("--mode", choices=("stage", "publish", "activate-existing"), default="stage")
     args = parser.parse_args()
     try:
-        {"prepare": prepare, "verifier": verifier, "publish": publish, "staged": staged}[args.command](args)
+        {"prepare": prepare, "verifier": verifier, "publish": publish, "staged": staged, "access": access}[args.command](args)
     except (UpdateError, OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         # No raw API responses, signed URLs, headers, environment or key data.
         print("Fork update publication failed: " + (str(error) if isinstance(error, UpdateError)

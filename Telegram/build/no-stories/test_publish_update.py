@@ -25,6 +25,20 @@ def release_metadata(identifier=123, tag=TAG, draft=True, **values):
 
 
 class TransportTests(unittest.TestCase):
+    def test_metadata_children_cannot_inherit_signing_build_or_model_secrets(self):
+        environment = {"TDESKTOP_UPDATE_SIGNING_KEY": "synthetic-signing-secret",
+            "TDESKTOP_API_HASH": "synthetic-build-secret", "TDESKTOP_RELEASE_APP_PRIVATE_KEY": "synthetic-app-secret",
+            "OPENAI_API_KEY": "synthetic-model-secret", "UNRELATED_SECRET": "synthetic-other-secret",
+            "GH_TOKEN": "synthetic-github", "GITHUB_TOKEN": "synthetic-github",
+            "GITHUB_RUN_ID": "123", "GITHUB_SHA": COMMIT, "PATH": "trusted-path",
+            "PYTHONPATH": "untrusted-import-path", "TELEGRAM_AUTO_PUBLISH_ENABLED": "true"}
+        with patch.object(os, "environ", environment):
+            authenticated = publish.control_child_environment(authenticated=True)
+            receipt = publish.control_child_environment(authenticated=False)
+        self.assertEqual(set(authenticated), {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_RUN_ID", "GITHUB_SHA", "PATH", "TELEGRAM_AUTO_PUBLISH_ENABLED"})
+        self.assertEqual(set(receipt), set(authenticated) - {"GH_TOKEN", "GITHUB_TOKEN"})
+        self.assertEqual(authenticated["GITHUB_SHA"], COMMIT)
+
     def test_only_http_404_is_treated_as_missing(self):
         path = f"/repos/{REPOSITORY}/releases/tags/{TAG}"
         with patch.object(publish, "request", return_value=object()):
@@ -77,6 +91,48 @@ class TransportTests(unittest.TestCase):
                         archive.writestr(item, b"target")
                 with self.assertRaises(UpdateError):
                     publish.unpack_artifact(root / "artifact.zip", root / "extract")
+
+
+class OwnerDispatchTests(unittest.TestCase):
+    def setUp(self):
+        owner = REPOSITORY.split("/", 1)[0]
+        self.env = {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_REF": "refs/heads/codex/no-stories",
+            "GITHUB_WORKFLOW_REF": REPOSITORY + "/.github/workflows/publish-fork-update.yml@refs/heads/codex/no-stories",
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": owner, "GITHUB_TRIGGERING_ACTOR": owner,
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": COMMIT}
+        self.run = {"id": 123, "run_attempt": 1, "head_sha": COMMIT, "head_branch": "codex/no-stories",
+            "event": "workflow_dispatch", "path": ".github/workflows/publish-fork-update.yml",
+            "repository": {"full_name": REPOSITORY}, "head_repository": {"full_name": REPOSITORY},
+            "actor": {"login": owner}, "triggering_actor": {"login": owner}}
+
+    def test_owner_dispatch_is_authenticated_against_actual_run(self):
+        with patch.object(os, "environ", self.env), patch.object(publish, "api", return_value=self.run) as api:
+            publish.require_owner_dispatch()
+        api.assert_called_once_with(f"/repos/{REPOSITORY}/actions/runs/123")
+
+    def test_service_actor_and_service_rerun_cannot_enter_manual_lane(self):
+        for field in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR"):
+            with self.subTest(field=field), patch.object(os, "environ", dict(self.env, **{field: "release-operator[bot]"})), patch.object(publish, "api") as api:
+                with self.assertRaisesRegex(UpdateError, "owner"):
+                    publish.require_owner_dispatch()
+                api.assert_not_called()
+        for field in ("actor", "triggering_actor"):
+            with self.subTest(field=field), patch.object(os, "environ", self.env), patch.object(publish, "api", return_value=dict(self.run, **{field: {"login": "release-operator[bot]"}})):
+                with self.assertRaisesRegex(UpdateError, "owner"):
+                    publish.require_owner_dispatch()
+
+    def test_unknown_run_attempt_head_or_workflow_is_rejected(self):
+        for change in ({"run_attempt": 2}, {"head_sha": "b" * 40}, {"path": "other.yml"}, {"event": "push"}, {"triggering_actor": {}}, {"triggering_actor": None}, {"head_repository": None}):
+            with self.subTest(change=change), patch.object(os, "environ", self.env), patch.object(publish, "api", return_value=dict(self.run, **change)):
+                with self.assertRaises(UpdateError):
+                    publish.require_owner_dispatch()
+
+    def test_manual_denial_happens_before_source_download_or_signing(self):
+        with patch.object(publish, "require_owner_dispatch", side_effect=UpdateError("owner required")), patch.object(publish, "source_run") as source, patch.object(publish, "sign_release") as sign:
+            with self.assertRaisesRegex(UpdateError, "owner"):
+                publish.prepare(SimpleNamespace(run="456", commit=COMMIT))
+        source.assert_not_called()
+        sign.assert_not_called()
 
 
 class AdmissionTests(unittest.TestCase):
@@ -201,6 +257,7 @@ class PublicationLifecycleTests(unittest.TestCase):
         publish.checksum_file(self.directory)
         self.args = SimpleNamespace(directory=self.directory, commit=COMMIT, run="456", mode="stage")
         self.guard = self.stack.enter_context(patch.object(publish, "require_native_job"))
+        self.owner = self.stack.enter_context(patch.object(publish, "require_owner_dispatch"))
         self.source = self.stack.enter_context(patch.object(publish, "source_run"))
         self.api = self.stack.enter_context(patch.object(publish, "api", side_effect=self.answer))
         self.commands = self.stack.enter_context(patch.object(publish.subprocess, "run", side_effect=self.command))
@@ -296,7 +353,7 @@ class PublicationLifecycleTests(unittest.TestCase):
         self.existing = release_metadata()
         self.existing["assets"] = self.assets()
         self.args.mode = "activate-existing"
-        self.stack.enter_context(patch.dict(os.environ, {"AUTO_REQUEST_ID": "a" * 64, "AUTO_INTENT_ID": "b" * 32}))
+        self.stack.enter_context(patch.object(os, "environ", {**os.environ, "AUTO_REQUEST_ID": "a" * 64, "AUTO_INTENT_ID": "b" * 32}))
         return self.stack.enter_context(patch.object(publish, "automatic_result"))
 
     def test_auto_activation_reuses_draft_without_upload_or_resigning(self):
@@ -338,7 +395,7 @@ class PublicationLifecycleTests(unittest.TestCase):
         self.commands.assert_not_called()
 
     def test_auto_staging_denial_stops_all_draft_writes(self):
-        self.stack.enter_context(patch.dict(os.environ, {"AUTO_REQUEST_ID": "a" * 64, "AUTO_INTENT_ID": "b" * 32}))
+        self.stack.enter_context(patch.object(os, "environ", {**os.environ, "AUTO_REQUEST_ID": "a" * 64, "AUTO_INTENT_ID": "b" * 32}))
         with patch.object(publish, "authorize_automatic", side_effect=UpdateError("immutable gate denied")):
             with self.assertRaisesRegex(UpdateError, "immutable gate"):
                 publish.publish(self.args)
