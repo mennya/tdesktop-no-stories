@@ -1,0 +1,381 @@
+// Test-only, offline fixtures over the real Account/Data/Storage/Qt code.
+// Compiled only with TDESKTOP_FORK_FEATURE_ACCEPTANCE and test API credentials.
+#include "tests/fork_feature_acceptance.h"
+#include "test/test_agent.h"
+#include "test/test_box_button.h"
+#include "test/test_log.h"
+#include "test/test_runner.h"
+#include "test/test_widgets.h"
+#include "core/application.h"
+#include "main/main_account.h"
+#include "main/main_domain.h"
+#include "main/main_session.h"
+#include "main/main_session_settings.h"
+#include "main/main_strict_mute.h"
+#include "storage/storage_account.h"
+#include "data/data_session.h"
+#include "data/data_user.h"
+#include "data/data_thread.h"
+#include "data/data_changes.h"
+#include "data/notify/data_notify_settings.h"
+#include "dialogs/dialogs_widget.h"
+#include "dialogs/dialogs_main_list.h"
+#include "dialogs/ui/dialogs_stories_list.h"
+#include "history/history.h"
+#include "history/history_item.h"
+#include "window/window_controller.h"
+#include "window/window_session_controller.h"
+#include "window/window_peer_menu.h"
+#include "window/notifications_manager.h"
+#include "ui/controls/userpic_button.h"
+#include "ui/dynamic_thumbnails.h"
+#include "ui/layers/generic_box.h"
+#include "ui/widgets/popup_menu.h"
+#include "styles/style_dialogs.h"
+#include "styles/style_widgets.h"
+#include "styles/style_userpic_button.h"
+#include "lang/lang_keys.h"
+#include "mainwindow.h"
+#include "settings.h"
+#include <QtCore/QDir>
+#include <QtCore/QFile>
+#include <QtCore/QFileInfo>
+#include <QtCore/QEventLoop>
+#include <QtCore/QJsonDocument>
+#include <QtCore/QJsonObject>
+#include <QtCore/QSaveFile>
+#include <QtGui/QAction>
+#include <QtGui/QPainter>
+#include <QtWidgets/QApplication>
+#include <QtNetwork/QHostAddress>
+#include <QtNetwork/QTcpSocket>
+
+namespace Window {
+void PeerMenuAddStrictMuteAction(
+    not_null<SessionController*> controller,
+    not_null<PeerData*> peer,
+    const PeerMenuCallback &addAction);
+} // namespace Window
+
+namespace Test {
+namespace {
+constexpr auto kSelfA = uint64(910001);
+constexpr auto kSelfB = uint64(910002);
+constexpr auto kOther = uint64(920001);
+constexpr auto kPreference = "fork.feature-acceptance.role.v1";
+
+struct State {
+    QString phase;
+    QString output;
+    QJsonObject cases;
+    QJsonObject controls;
+    Main::Account *a = nullptr;
+    Main::Account *b = nullptr;
+    UserData *peerA = nullptr;
+    UserData *peerB = nullptr;
+    History *history = nullptr;
+    HistoryItem *message = nullptr;
+    QPointer<QAction> action;
+    std::unique_ptr<Ui::PopupMenu> menu;
+    Ui::PeerUserpicView photoView;
+    std::shared_ptr<QImage> lateView;
+    std::unique_ptr<Ui::UserpicButton> avatar;
+    std::unique_ptr<QWidget> canvas;
+    uint64 anchor = 0;
+    bool ready = false;
+};
+
+void Record(const std::shared_ptr<State> &s, const char *name, bool value) {
+    s->cases.insert(QString::fromLatin1(name), value);
+    Check(value, QString::fromLatin1(name));
+}
+void Control(const std::shared_ptr<State> &s, const char *name, bool value) {
+    s->controls.insert(QString::fromLatin1(name), value);
+    Check(value, u"negative-control: "_q + QString::fromLatin1(name));
+}
+
+MTPUser Self(uint64 id) {
+    return MTP_user(MTP_flags(MTPDuser::Flag::f_self | MTPDuser::Flag::f_first_name),
+        MTP_long(id), MTPlong(), MTP_string("Offline Fixture"), MTPstring(), MTPstring(),
+        MTPstring(), MTPUserProfilePhoto(), MTPUserStatus(), MTPint(),
+        MTPVector<MTPRestrictionReason>(), MTPstring(), MTPstring(), MTPEmojiStatus(),
+        MTPVector<MTPUsername>(), MTPRecentStory(), MTPPeerColor(), MTPPeerColor(),
+        MTPint(), MTPlong(), MTPlong(), MTPlong());
+}
+
+void Photo(not_null<UserData*> peer, bool personal, int id = 71) {
+    peer->setPhoto(MTP_userProfilePhoto(
+        MTP_flags(personal ? MTPDuserProfilePhoto::Flag::f_personal : MTPDuserProfilePhoto::Flag()),
+        MTP_long(id), MTPbytes(), MTP_int(2)));
+}
+
+QImage Paint(not_null<PeerData*> peer, Ui::PeerUserpicView &view) {
+    auto image = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    auto painter = QPainter(&image);
+    peer->paintUserpic(painter, view, 0, 0, 64, true);
+    painter.end();
+    return image;
+}
+
+bool ContainsMarker(const QImage &image) {
+    for (auto y = 0; y != image.height(); ++y) {
+        for (auto x = 0; x != image.width(); ++x) {
+            if (image.pixelColor(x, y) == QColor(251, 3, 197)) return true;
+        }
+    }
+    return false;
+}
+
+Main::Account *Account(const QString &role, uint64 self, bool &found) {
+    auto &domain = Core::App().domain();
+    Main::Account *result = nullptr;
+    for (const auto &[index, candidate] : domain.accounts()) {
+        if (candidate->mtp().environment() == MTP::Environment::Test
+            && candidate->local().readPref<QString>(kPreference) == role) {
+            result = candidate.get();
+            break;
+        }
+    }
+    found = (result != nullptr);
+    if (!result) {
+        result = domain.add(MTP::Environment::Test);
+        result->local().writePref<QString>(kPreference, role);
+    }
+    if (!result->sessionExists()) result->createSession(Self(self));
+    if (result->session().userId() != UserId(self)) return nullptr;
+    return result;
+}
+
+QString Unavailable(const std::shared_ptr<State> &s) {
+    return s->ready ? QString() : u"offline synthetic account fixture unavailable"_q;
+}
+
+void Finish(const std::shared_ptr<State> &s) {
+    const auto required = {"fixture_isolated", "network_denied", "stories_hidden", "strict_mute_menu",
+        "strict_mute_attention", "strict_mute_notifications", "personal_avatars",
+        "avatar_late_completion", "account_isolation"};
+    auto passed = true;
+    for (const auto name : required) {
+        passed &= s->cases.value(QString::fromLatin1(name)).toBool(false);
+    }
+    if (s->phase == u"restart"_q) passed &= s->cases.value(u"account_restart_persistence"_q).toBool(false);
+    for (const auto name : {"unmuted_attention", "personal_photo_pixels", "actual_stories_widget"}) {
+        passed &= s->controls.value(QString::fromLatin1(name)).toBool(false);
+    }
+    passed &= (FailureCount() == 0) && (SkippedCount() == 0);
+    if (s->phase == u"negative-control"_q) {
+        // The driver MUST observe this actual failed check and reject it.
+        Record(s, "forced_failure_tripwire", false);
+        passed = false;
+    }
+    auto output = QSaveFile(s->output);
+    if (!output.open(QIODevice::WriteOnly)) { Fail(u"native receipt open"_q); return; }
+    const auto document = QJsonDocument(QJsonObject{
+        {u"schema"_q, 1}, {u"contract"_q, u"fork-feature-acceptance-native-v1"_q},
+        {u"phase"_q, s->phase}, {u"status"_q, passed ? u"passed"_q : u"failed"_q},
+        {u"source_commit"_q, QString::fromLatin1(TDESKTOP_FORK_ACCEPTANCE_SOURCE_SHA)},
+        {u"build_marker"_q, u"TDESKTOP_FORK_FEATURE_ACCEPTANCE_ONLY"_q},
+        {u"cases"_q, s->cases}, {u"negative_controls"_q, s->controls},
+    }).toJson(QJsonDocument::Compact);
+    if (output.write(document) != document.size() || !output.commit()) Fail(u"native receipt commit"_q);
+}
+} // namespace
+
+void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
+    const auto s = std::make_shared<State>();
+    s->phase = qEnvironmentVariable("TDESKTOP_FORK_ACCEPTANCE_PHASE");
+    s->output = QDir(EvidenceDir()).filePath(u"fork-feature-acceptance-native.json"_q);
+    runner->onFinish([=] {
+        Finish(s);
+        // Release Qt children before either their parents or application/domain
+        // teardown; the static Runner retains its callbacks until process exit.
+        s->avatar.reset();
+        s->menu.reset();
+        s->canvas.reset();
+    });
+    runner->add({
+        .name = u"fork acceptance: isolated synthetic accounts"_q,
+        .run = [=] {
+            auto safe = Active() && qEnvironmentVariable("GITHUB_ACTIONS") == u"true"_q
+                && qEnvironmentVariable("RUNNER_ENVIRONMENT") == u"github-hosted"_q
+                && qEnvironmentVariable("TDESKTOP_FORK_ACCEPTANCE_NETWORK_BLOCKED") == u"1"_q
+                && (s->phase == u"seed"_q || s->phase == u"restart"_q || s->phase == u"negative-control"_q);
+            const auto root = qEnvironmentVariable("TDESKTOP_FORK_ACCEPTANCE_ROOT");
+            auto marker = QFile(QDir(root).filePath(u"fork-acceptance.marker"_q));
+            const auto nonce = qEnvironmentVariable("TDESKTOP_FORK_ACCEPTANCE_NONCE").toUtf8();
+            safe &= !root.isEmpty() && QDir::isAbsolutePath(root) && nonce.size() == 64
+                && QFileInfo(QCoreApplication::applicationFilePath()).absoluteFilePath().startsWith(
+                    QDir(root).absolutePath() + '/');
+            safe &= marker.open(QIODevice::ReadOnly) && marker.size() == 64 && marker.readAll() == nonce;
+            if (s->phase != u"restart"_q) {
+                for (const auto &[index, account] : Core::App().domain().accounts()) safe &= !account->sessionExists();
+            }
+            Record(s, "fixture_isolated", safe);
+            if (!safe) return;
+            // The trusted driver first connects successfully to this exact public
+            // IPv4/port from its own process, then installs/readbacks a firewall
+            // rule for THIS executable. No synthetic data exists before this
+            // real denied transport control finishes.
+            const auto address = QHostAddress(qEnvironmentVariable("TDESKTOP_FORK_ACCEPTANCE_PROBE_ADDRESS"));
+            const auto validAddress = address.protocol() == QAbstractSocket::IPv4Protocol
+                && !address.isLoopback() && !address.isNull();
+            auto probe = QTcpSocket();
+            if (validAddress) probe.connectToHost(address, 443);
+            const auto denied = validAddress && !probe.waitForConnected(3000);
+            probe.abort();
+            Record(s, "network_denied", denied);
+            if (!denied) return;
+            auto foundA = false, foundB = false;
+            s->a = Account(u"A"_q, kSelfA, foundA);
+            if (!s->a) return;
+            Core::App().domain().activate(s->a);
+            s->b = Account(u"B"_q, kSelfB, foundB);
+            if (!s->b) return;
+            s->peerA = s->a->session().data().user(UserId(kOther));
+            s->peerB = s->b->session().data().user(UserId(kOther));
+            for (const auto peer : {s->peerA, s->peerB}) peer->setName(u"Synthetic Peer"_q, {}, {}, {});
+            s->history = s->a->session().data().history(s->peerA);
+            s->history->clearFolder();
+            s->a->session().data().chatsList()->setLoaded();
+            s->message = s->history->addNewLocalMessage({.id = s->history->owner().nextLocalMessageId(),
+                .flags = MessageFlag::Local | MessageFlag::HasFromId,
+                .from = s->peerA->id, .date = 1700000000}, {u"Synthetic message"_q}, MTP_messageMediaEmpty());
+            s->history->updateChatListExistence();
+            s->history->setChatListTimeId(1700000000);
+            if (s->phase == u"restart"_q) {
+                Record(s, "account_restart_persistence", foundA && foundB
+                    && Main::IsStrictMuted(s->peerA) && !Main::IsStrictMuted(s->peerB));
+            }
+            s->a->session().strictMute().set(s->peerA, false);
+            s->b->session().strictMute().set(s->peerB, false);
+            Core::App().domain().activate(s->a);
+            s->ready = true;
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: actual dialogs and story-list control"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return Core::App().activePrimaryWindow()->sessionController() != nullptr; },
+        .then = [=] {
+            const auto window = Core::App().activePrimaryWindow()->widget();
+            const auto dialogs = FindAll<Dialogs::Widget>(window);
+            Record(s, "stories_hidden", !dialogs.empty() && FindAll<Dialogs::Stories::List>(window).empty());
+            s->canvas = std::make_unique<QWidget>();
+            s->canvas->resize(512, 512);
+            auto content = Dialogs::Stories::Content{
+                .elements = {{.id = kOther, .name = u"Synthetic"_q,
+                    .thumbnail = Ui::MakeUserpicThumbnail(s->peerA, true), .count = 1}}, .total = 1};
+            auto control = Dialogs::Stories::List(s->canvas.get(), st::dialogsStoriesList, rpl::single(std::move(content)));
+            Control(s, "actual_stories_widget", !control.empty());
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: trigger real strict-mute menu action"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .run = [=] {
+            const auto controller = Core::App().activePrimaryWindow()->sessionController();
+            s->menu = std::make_unique<Ui::PopupMenu>(Core::App().activePrimaryWindow()->widget());
+            Window::PeerMenuAddStrictMuteAction(controller, s->peerA,
+                [&](const QString &text, Fn<void()> handler, const style::icon *icon) {
+                    auto action = s->menu->addAction(text, std::move(handler), icon);
+                    s->action = action;
+                    return action;
+                });
+            if (s->action) s->action->trigger();
+        },
+        .until = [=] {
+            const auto box = FindFirst<Ui::GenericBox>(Core::App().activePrimaryWindow()->widget());
+            return BoxButtonReady(box, tr::lng_strict_mute_enable(tr::now));
+        },
+        .then = [=] {
+            const auto box = FindFirst<Ui::GenericBox>(Core::App().activePrimaryWindow()->widget());
+            const auto clicked = ClickBoxButton(box, tr::lng_strict_mute_enable(tr::now));
+            Record(s, "strict_mute_menu", clicked && Main::IsStrictMuted(s->peerA));
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: real unread projection and notification scheduler"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .then = [=] {
+            s->anchor = s->history->sortKeyInChatList(FilterId());
+            s->history->setUnreadCount(7);
+            const auto raw = s->history->chatListUnreadState().messages;
+            const auto muted = s->a->session().data().unreadBadge();
+            s->history->setChatListTimeId(1700001000);
+            const auto frozen = s->history->sortKeyInChatList(FilterId()) == s->anchor;
+            s->a->session().strictMute().set(s->peerA, false);
+            const auto unmuted = s->a->session().data().unreadBadge();
+            Control(s, "unmuted_attention", unmuted > muted);
+            s->a->session().strictMute().set(s->peerA, true);
+            Record(s, "strict_mute_attention", raw == 7 && frozen && s->history->chatListUnreadState().messages == raw
+                && s->a->session().data().unreadBadge() == muted);
+            auto &system = Core::App().notifications();
+            system.clearAllFast();
+            for (const auto type : {Data::ItemNotificationType::Message, Data::ItemNotificationType::Reaction,
+                                    Data::ItemNotificationType::PollVote}) {
+                const auto notification = Data::ItemNotification{
+                    .item = s->message, .reactionOrVoteSender = s->peerA, .type = type};
+                s->history->pushNotification(notification);
+                system.schedule(notification);
+            }
+            const auto blocked = system.forkAcceptancePendingCount() == 0;
+            s->a->session().strictMute().set(s->peerA, false);
+            s->history->pushNotification({.item = s->message});
+            system.schedule({.item = s->message});
+            const auto allowed = system.forkAcceptancePendingCount() > 0;
+            system.clearAllFast();
+            s->a->session().strictMute().set(s->peerA, true);
+            Record(s, "strict_mute_notifications", blocked && allowed);
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: actual user-photo provider, Qt painting and widget"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .then = [=] {
+            Photo(s->peerA, true);
+            s->photoView = s->peerA->createUserpicView();
+            if (!s->photoView.cloud) { Record(s, "personal_avatars", false); return; }
+            *s->photoView.cloud = QImage(64, 64, QImage::Format_ARGB32_Premultiplied);
+            s->photoView.cloud->fill(QColor(251, 3, 197));
+            const auto personal = ContainsMarker(Paint(s->peerA, s->photoView));
+            Control(s, "personal_photo_pixels", personal);
+            s->avatar = std::make_unique<Ui::UserpicButton>(s->canvas.get(), s->peerA, st::defaultUserpicButton);
+            s->avatar->show();
+            const auto actualWidget = ContainsMarker(s->avatar->grab().toImage());
+            s->lateView = s->photoView.cloud;
+            Photo(s->peerA, false); // same-id flag transition, keep a warm image/view
+            QCoreApplication::sendPostedEvents();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            const auto removed = !ContainsMarker(Paint(s->peerA, s->photoView));
+            const auto removedWidget = !ContainsMarker(s->avatar->grab().toImage());
+            s->lateView->fill(QColor(251, 3, 197)); // complete an obsolete download
+            const auto lateHidden = !ContainsMarker(Paint(s->peerA, s->photoView));
+            Photo(s->peerA, true);
+            QCoreApplication::sendPostedEvents();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            const auto restored = ContainsMarker(Paint(s->peerA, s->photoView));
+            const auto restoredWidget = ContainsMarker(s->avatar->grab().toImage());
+            Record(s, "personal_avatars", personal && actualWidget && removed && removedWidget && restored && restoredWidget);
+            Record(s, "avatar_late_completion", lateHidden);
+            Photo(s->peerB, false);
+            auto other = s->peerB->createUserpicView();
+            other.cloud = s->photoView.cloud;
+            other.cached = Paint(s->peerA, s->photoView);
+            const auto poisoned = ContainsMarker(other.cached);
+            const auto accountPixels = poisoned && !ContainsMarker(Paint(s->peerB, other));
+            Record(s, "account_isolation", s->peerA->id == s->peerB->id && s->peerA != s->peerB
+                && Main::IsStrictMuted(s->peerA) && !Main::IsStrictMuted(s->peerB)
+                && accountPixels && ContainsMarker(Paint(s->peerA, s->photoView)));
+            Core::App().domain().activate(s->b);
+            Core::App().domain().activate(s->a);
+        },
+    });
+    // Let normal Storage::Account timers flush before the runner's ordinary quit;
+    // the driver relaunches the same disposable profile for the restart phase.
+    runner->add({.name = u"fork acceptance: flush account-local persistence"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .run = [=] { s->anchor = crl::now(); },
+        .until = [=] { return crl::now() - s->anchor >= 3000; }});
+}
+} // namespace Test

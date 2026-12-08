@@ -292,6 +292,58 @@ class PublicationLifecycleTests(unittest.TestCase):
         self.source.assert_not_called()
         self.commands.assert_not_called()
 
+    def automatic_draft(self):
+        self.existing = release_metadata()
+        self.existing["assets"] = self.assets()
+        self.args.mode = "activate-existing"
+        self.stack.enter_context(patch.dict(os.environ, {"AUTO_REQUEST_ID": "a" * 64, "AUTO_INTENT_ID": "b" * 32}))
+        return self.stack.enter_context(patch.object(publish, "automatic_result"))
+
+    def test_auto_activation_reuses_draft_without_upload_or_resigning(self):
+        result = self.automatic_draft()
+        events = []
+        def gate(phase, directory):
+            events.append("final_gate")
+            self.commands.assert_not_called()
+            self.assertEqual((phase, directory), ("activate", self.directory))
+            return {"publication_allowed": True}
+        with patch.object(publish, "authorize_automatic", side_effect=gate):
+            publish.publish(self.args)
+        self.assertEqual(events, ["final_gate"])
+        self.assertEqual([call.args[0][2] for call in self.commands.call_args_list], ["edit"])
+        result.assert_called_once_with(self.args, "published")
+
+    def test_auto_activation_after_window_defers_without_any_release_mutation(self):
+        result = self.automatic_draft()
+        with patch.object(publish, "authorize_automatic", return_value={"publication_allowed": False, "status": "deferred"}):
+            publish.publish(self.args)
+        self.commands.assert_not_called()
+        self.assertTrue(self.existing["draft"])
+        result.assert_called_once_with(self.args, "deferred")
+
+    def test_auto_activation_rejects_replaced_draft_before_gate_or_write(self):
+        self.automatic_draft()
+        self.existing["assets"][0]["digest"] = "sha256:" + "0" * 64
+        with patch.object(publish, "authorize_automatic") as gate, self.assertRaisesRegex(UpdateError, "assets changed"):
+            publish.publish(self.args)
+        gate.assert_not_called()
+        self.commands.assert_not_called()
+
+    def test_auto_publication_cannot_enter_legacy_sign_and_publish_path(self):
+        self.automatic_draft()
+        self.args.mode = "publish"
+        with self.assertRaisesRegex(UpdateError, "reuse"):
+            publish.publish(self.args)
+        self.guard.assert_not_called()
+        self.commands.assert_not_called()
+
+    def test_auto_staging_denial_stops_all_draft_writes(self):
+        self.stack.enter_context(patch.dict(os.environ, {"AUTO_REQUEST_ID": "a" * 64, "AUTO_INTENT_ID": "b" * 32}))
+        with patch.object(publish, "authorize_automatic", side_effect=UpdateError("immutable gate denied")):
+            with self.assertRaisesRegex(UpdateError, "immutable gate"):
+                publish.publish(self.args)
+        self.commands.assert_not_called()
+
     def test_unknown_or_newer_latest_release_is_not_replaced(self):
         self.args.mode = "publish"
         for tag in ("unknown", "fork-v7.4.1-b21012", "fork-v7.4.2-b1"):

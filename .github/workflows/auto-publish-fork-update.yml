@@ -1,0 +1,151 @@
+name: Automatic fork publication
+run-name: Automatic fork controller
+
+on:
+  workflow_run:
+    workflows: [Telegram Release Watch, No Stories Windows x64, Publish signed fork update]
+    types: [completed]
+  schedule:
+    - cron: '*/30 0-5 * * *'
+  workflow_dispatch:
+    inputs:
+      watch_run:
+        description: Optional exact trusted Release Watch run to inspect
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: telegram-strict-auto-publication
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'mennya/tdesktop-no-stories' &&
+      github.ref == 'refs/heads/codex/no-stories' &&
+      vars.TELEGRAM_AUTO_PUBLISH_ENABLED == 'true' &&
+      (github.event_name != 'workflow_run' ||
+       github.event.workflow_run.head_repository.full_name == 'mennya/tdesktop-no-stories')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+      request_id: ${{ steps.plan.outputs.request_id }}
+      error: ${{ steps.plan.outputs.error }}
+    env:
+      TELEGRAM_AUTO_PUBLISH_ENABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_ENABLED }}
+      TELEGRAM_AUTO_PUBLISH_POLICY_SHA256: ${{ vars.TELEGRAM_AUTO_PUBLISH_POLICY_SHA256 }}
+    steps:
+      - name: Checkout only trusted controller source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Collect authenticated release facts without mutations
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REQUESTED_WATCH_RUN: ${{ inputs.watch_run }}
+          EVENT_WATCH_RUN: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Telegram Release Watch' && github.event.workflow_run.id || '' }}
+          EVENT_WATCH_ATTEMPT: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Telegram Release Watch' && github.event.workflow_run.run_attempt || '' }}
+        run: |
+          args=()
+          if [ -n "$EVENT_WATCH_RUN" ]; then
+            args+=(--watch-run "$EVENT_WATCH_RUN" --watch-attempt "$EVENT_WATCH_ATTEMPT")
+          elif [ -n "$REQUESTED_WATCH_RUN" ]; then
+            args+=(--watch-run "$REQUESTED_WATCH_RUN")
+          fi
+          python3 .github/scripts/auto_publish_controller.py plan "${args[@]}" --output auto-plan.json
+      - name: Retain the read-only controller decision
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: auto-plan-${{ github.run_attempt }}
+          path: auto-plan.json
+          if-no-files-found: error
+          retention-days: 90
+
+  advance:
+    needs: plan
+    if: needs.plan.outputs.status == 'ready' || needs.plan.outputs.status == 'reconcile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: tdesktop-release-operator
+    outputs:
+      request_id: ${{ steps.advance.outputs.request_id }}
+      error: ${{ steps.advance.outputs.error }}
+    env:
+      TELEGRAM_AUTO_PUBLISH_ENABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_ENABLED }}
+      TELEGRAM_AUTO_PUBLISH_POLICY_SHA256: ${{ vars.TELEGRAM_AUTO_PUBLISH_POLICY_SHA256 }}
+    steps:
+      - name: Checkout only trusted operator source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Mint a short-lived repository-only release token
+        id: operator
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ vars.TDESKTOP_RELEASE_APP_ID }}
+          private-key: ${{ secrets.TDESKTOP_RELEASE_APP_PRIVATE_KEY }}
+          owner: mennya
+          repositories: tdesktop-no-stories
+          permission-contents: write
+          permission-actions: write
+      - name: Recompute all gates and perform at most one recorded action
+        id: advance
+        env:
+          GH_TOKEN: ${{ steps.operator.outputs.token }}
+          GITHUB_TOKEN: ${{ steps.operator.outputs.token }}
+          REQUESTED_WATCH_RUN: ${{ inputs.watch_run }}
+          EVENT_WATCH_RUN: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Telegram Release Watch' && github.event.workflow_run.id || '' }}
+          EVENT_WATCH_ATTEMPT: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.name == 'Telegram Release Watch' && github.event.workflow_run.run_attempt || '' }}
+        run: |
+          args=()
+          if [ -n "$EVENT_WATCH_RUN" ]; then
+            args+=(--watch-run "$EVENT_WATCH_RUN" --watch-attempt "$EVENT_WATCH_ATTEMPT")
+          elif [ -n "$REQUESTED_WATCH_RUN" ]; then
+            args+=(--watch-run "$REQUESTED_WATCH_RUN")
+          fi
+          python3 .github/scripts/auto_publish_controller.py advance "${args[@]}" --output auto-result.json
+      - name: Retain controller action receipt
+        if: always() && hashFiles('auto-result.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: auto-controller-result-${{ github.run_attempt }}
+          path: auto-result.json
+          if-no-files-found: error
+          retention-days: 90
+
+  notify-failure:
+    needs: [plan, advance]
+    if: always() && (needs.plan.result == 'failure' || needs.advance.result == 'failure')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout the trusted fixed notification route
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Notify once through the existing durable Watch outbox
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+          PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+          TELEGRAM_AUTO_PUBLISH_ENABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_ENABLED }}
+          TELEGRAM_AUTO_PUBLISH_POLICY_SHA256: ${{ vars.TELEGRAM_AUTO_PUBLISH_POLICY_SHA256 }}
+          FAILURE_CODE: ${{ needs.advance.outputs.error || needs.plan.outputs.error || 'CONTROLLER_FAILED' }}
+          REQUEST_ID: ${{ needs.advance.outputs.request_id || needs.plan.outputs.request_id }}
+        run: |
+          args=(--code "$FAILURE_CODE")
+          if [ -n "$REQUEST_ID" ]; then args+=(--request-id "$REQUEST_ID"); fi
+          python3 .github/scripts/auto_publish_controller.py notify "${args[@]}"

@@ -1,4 +1,5 @@
 name: Publish signed fork update
+run-name: ${{ inputs.auto_request_id != '' && format('Auto fork update {0} {1} {2}', inputs.auto_request_id, inputs.auto_intent_id, inputs.mode) || 'Manual signed fork update' }}
 
 on:
   workflow_dispatch:
@@ -18,9 +19,26 @@ on:
       mode:
         description: Stage a reviewed draft or publish the update channel
         type: choice
-        options: [stage, publish]
+        options: [stage, publish, activate-existing]
         default: stage
         required: true
+
+      auto_request_id:
+        description: Trusted automatic ledger request digest; leave empty for manual publication
+        type: string
+        required: false
+      auto_intent_id:
+        description: Trusted one-use automatic ledger intent
+        type: string
+        required: false
+      staged_run:
+        description: Exact successful publisher run whose signed bytes will be activated
+        type: string
+        required: false
+      staged_attempt:
+        description: Exact staged publisher attempt
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -28,6 +46,12 @@ permissions:
 concurrency:
   group: personal-fork-update-publication
   cancel-in-progress: false
+
+env:
+  AUTO_REQUEST_ID: ${{ inputs.auto_request_id }}
+  AUTO_INTENT_ID: ${{ inputs.auto_intent_id }}
+  TELEGRAM_AUTO_PUBLISH_ENABLED: ${{ vars.TELEGRAM_AUTO_PUBLISH_ENABLED }}
+  TELEGRAM_AUTO_PUBLISH_POLICY_SHA256: ${{ vars.TELEGRAM_AUTO_PUBLISH_POLICY_SHA256 }}
 
 jobs:
   sign:
@@ -39,20 +63,39 @@ jobs:
       contents: read
       actions: read
     outputs:
-      source_run: ${{ steps.prepare.outputs.source_run }}
-      source_sha: ${{ steps.prepare.outputs.source_sha }}
-      tag: ${{ steps.prepare.outputs.tag }}
-      build: ${{ steps.prepare.outputs.build }}
+      source_run: ${{ steps.prepare.outputs.source_run || steps.restore.outputs.source_run }}
+      source_sha: ${{ steps.prepare.outputs.source_sha || steps.restore.outputs.source_sha }}
+      tag: ${{ steps.prepare.outputs.tag || steps.restore.outputs.tag }}
+      build: ${{ steps.prepare.outputs.build || steps.restore.outputs.build }}
     steps:
       - name: Checkout trusted publication code and history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Authenticate artifacts and sign the fork package and feed
-        id: prepare
+      - name: Authorize the recorded automatic staging intent before loading the signing key
+        if: inputs.auto_request_id != '' && inputs.mode != 'activate-existing'
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/auto_publish_controller.py authorize --request-id "$AUTO_REQUEST_ID" --intent-id "$AUTO_INTENT_ID" --phase stage --output auto-authorization.json
+      - name: Reuse the exact authenticated staged signed bytes
+        id: restore
+        if: inputs.mode == 'activate-existing'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          STAGED_RUN: ${{ inputs.staged_run }}
+          STAGED_ATTEMPT: ${{ inputs.staged_attempt }}
+        run: python3 Telegram/build/no-stories/publish_update.py staged --run "$SOURCE_RUN" --commit "$SOURCE_COMMIT" --stage-run "$STAGED_RUN" --stage-attempt "$STAGED_ATTEMPT"
+      - name: Authenticate artifacts and sign the fork package and feed
+        id: prepare
+        if: inputs.mode != 'activate-existing'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           TDESKTOP_UPDATE_SIGNING_KEY: ${{ secrets.TDESKTOP_UPDATE_SIGNING_KEY }}
           SOURCE_RUN: ${{ inputs.source_run }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
@@ -64,7 +107,7 @@ jobs:
       - name: Transfer only public signed release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: signed-fork-update
+          name: signed-fork-update-${{ github.run_attempt }}
           path: signed-release/*
           if-no-files-found: error
           retention-days: 30
@@ -82,23 +125,51 @@ jobs:
         shell: pwsh
     env:
       GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
       SOURCE_RUN: ${{ needs.sign.outputs.source_run }}
       SOURCE_COMMIT: ${{ needs.sign.outputs.source_sha }}
     steps:
       - name: Checkout trusted artifact download code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Download signed release and exact native verifier
         run: |
-          gh run download $env:GITHUB_RUN_ID --repo mennya/tdesktop-no-stories --name signed-fork-update --dir signed-release
+          gh run download $env:GITHUB_RUN_ID --repo mennya/tdesktop-no-stories --name "signed-fork-update-$env:GITHUB_RUN_ATTEMPT" --dir signed-release
           if ($LASTEXITCODE -ne 0) { throw 'Could not download signed files.' }
           python Telegram/build/no-stories/publish_update.py verifier --run $env:SOURCE_RUN --commit $env:SOURCE_COMMIT
           if ($LASTEXITCODE -ne 0) { throw 'Native verifier artifact identity or digest did not match.' }
       - name: Verify feed, signature, native decompression and executable hashes
         run: |
-          & ./native-verifier/test_fork_update.exe --verify-release (Join-Path $env:GITHUB_WORKSPACE 'signed-release') $env:SOURCE_COMMIT
+          $nativeOutput = & ./native-verifier/test_fork_update.exe --verify-release (Join-Path $env:GITHUB_WORKSPACE 'signed-release') $env:SOURCE_COMMIT
           if ($LASTEXITCODE -ne 0) { throw 'Shipping Windows verification rejected the release.' }
+          $nativeOutput | Set-Content -LiteralPath signature-native-output.txt -Encoding utf8NoBOM
+          $nativeOutput
+
+      - name: Export the immutable installed and last-published compatibility anchors
+        if: inputs.auto_request_id != ''
+        run: |
+          python .github/scripts/auto_publish_controller.py baseline --request-id $env:AUTO_REQUEST_ID --intent-id $env:AUTO_INTENT_ID --output trusted-baseline.json
+          if ($LASTEXITCODE -ne 0) { throw 'Trusted compatibility baseline is unavailable.' }
+      - name: Verify the new signed bytes with installed and published native updaters
+        if: inputs.auto_request_id != ''
+        run: |
+          python Telegram/build/no-stories/verify_installed_compatibility.py --baseline trusted-baseline.json --directory signed-release --commit $env:SOURCE_COMMIT --output installed-compatibility.json
+          if ($LASTEXITCODE -ne 0) { throw 'Installed-client compatibility rejected the signed update.' }
+      - name: Emit exact automatic signed-release acceptance
+        if: inputs.auto_request_id != '' && inputs.mode == 'stage'
+        run: |
+          python .github/scripts/auto_publish_evidence.py stage --directory signed-release --compatibility installed-compatibility.json --native-output signature-native-output.txt --baseline trusted-baseline.json --request-id $env:AUTO_REQUEST_ID --intent-id $env:AUTO_INTENT_ID --source-run $env:SOURCE_RUN --source-commit $env:SOURCE_COMMIT --output auto-stage.json
+          if ($LASTEXITCODE -ne 0) { throw 'Automatic signed-release evidence is incomplete.' }
+      - name: Retain automatic signed-release acceptance
+        if: inputs.auto_request_id != '' && inputs.mode == 'stage'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: auto-publication-stage-${{ github.run_attempt }}
+          path: auto-stage.json
+          if-no-files-found: error
+          retention-days: 90
 
   publish:
     needs: [sign, verify-windows]
@@ -111,6 +182,7 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
       SOURCE_RUN: ${{ needs.sign.outputs.source_run }}
       SOURCE_COMMIT: ${{ needs.sign.outputs.source_sha }}
       RELEASE_MODE: ${{ inputs.mode }}
@@ -118,8 +190,17 @@ jobs:
       - name: Checkout trusted publication code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Publish the native-verified release
         run: |
-          gh run download "$GITHUB_RUN_ID" --repo mennya/tdesktop-no-stories --name signed-fork-update --dir signed-release
+          gh run download "$GITHUB_RUN_ID" --repo mennya/tdesktop-no-stories --name "signed-fork-update-$GITHUB_RUN_ATTEMPT" --dir signed-release
           python3 Telegram/build/no-stories/publish_update.py publish --run "$SOURCE_RUN" --commit "$SOURCE_COMMIT" --mode "$RELEASE_MODE"
+      - name: Retain the exact feed publication or no-write deferral receipt
+        if: inputs.auto_request_id != '' && inputs.mode == 'activate-existing'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: auto-publication-result-${{ github.run_attempt }}
+          path: auto-publication-result.json
+          if-no-files-found: error
+          retention-days: 90

@@ -69,7 +69,7 @@ jobs:
           curl --fail --show-error --location --retry 2 --max-time 60 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz --output "$tools/actionlint.tar.gz"
           printf '%s  %s\n' 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 "$tools/actionlint.tar.gz" | sha256sum --check
           tar --extract --gzip --file "$tools/actionlint.tar.gz" --directory "$tools" actionlint
-          "$tools/actionlint" -color .github/workflows/no-stories-windows.yml .github/workflows/no-stories-candidate.yml .github/workflows/release-watch.yml .github/workflows/prepare-fork-update.yml .github/workflows/prepare-codex-agent.yml
+          "$tools/actionlint" -color .github/workflows/no-stories-windows.yml .github/workflows/no-stories-candidate.yml .github/workflows/release-watch.yml .github/workflows/prepare-fork-update.yml .github/workflows/prepare-codex-agent.yml .github/workflows/publish-fork-update.yml .github/workflows/auto-publish-fork-update.yml
 
       - name: Validate the checked-in Watch configuration
         run: python3 -c "import sys; sys.path.insert(0, '.github/scripts'); import release_watch; release_watch.load_config('.github/release-watch-config.json')"
@@ -95,6 +95,9 @@ jobs:
           python3 -m unittest discover -s .github/scripts -p 'test_notify_preparation.py' -v
           python3 -m unittest discover -s .github/scripts -p 'test_verification_startup.py' -v
           python3 -m unittest discover -s .github/scripts -p 'test_candidate_isolation.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_auto_publish*.py' -v
+          python3 -m unittest discover -s Telegram/build/no-stories -p 'test_verify_installed_compatibility.py' -v
+          python3 -m unittest discover -s Telegram/build/no-stories -p 'test_feature_acceptance.py' -v
 
       - name: Check extracted production behavior and object selection
         if: inputs.windows_required
@@ -240,6 +243,7 @@ jobs:
         env:
           PIPELINE: validation
           BUILD_KIND: verification
+          FORK_FEATURE_ACCEPTANCE: ${{ inputs.verification_packages && 'true' || 'false' }}
           TDESKTOP_API_ID: ''
           TDESKTOP_API_HASH: ''
         run: python TBuild/tdesktop/Telegram/build/no-stories/configure.py
@@ -330,6 +334,27 @@ jobs:
           TDESKTOP_API_HASH: ''
           EXPECTED_SOURCE: ${{ inputs.source_sha }}
         run: python TBuild/tdesktop/.github/scripts/check_verification_startup.py --artifacts artifacts --expected-commit $env:EXPECTED_SOURCE --launch
+
+      - name: Exercise actual fork features in an offline synthetic profile
+        if: inputs.verification_packages
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+          EXPECTED_SOURCE: ${{ inputs.source_sha }}
+        run: |
+          python TBuild/tdesktop/Telegram/build/no-stories/check_feature_acceptance.py --executable "$env:USERPROFILE/TBuild/tdesktop/out/Release/Telegram.exe" --expected-commit $env:EXPECTED_SOURCE --output feature-evidence/fork-feature-acceptance.json --launch
+          if ($LASTEXITCODE -ne 0) { throw 'Actual fork feature acceptance failed.' }
+
+      - name: Retain actual fork feature evidence
+        if: always() && inputs.verification_packages && hashFiles('feature-evidence/fork-feature-acceptance.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fork-feature-acceptance-${{ github.run_number }}-${{ github.run_attempt }}
+          path: feature-evidence/fork-feature-acceptance.json
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Retain verification packages and startup evidence
         if: inputs.verification_packages

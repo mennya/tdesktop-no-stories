@@ -261,6 +261,12 @@ System::NotificationInHistoryKey::NotificationInHistoryKey(
 , type(type) {
 }
 
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+int System::forkAcceptancePendingCount() const {
+	return int(_whenMaps.size() + _whenAlerts.size() + _waiters.size() + _settingWaiters.size());
+}
+#endif
+
 System::System()
 : _waitTimer([=] { showNext(); })
 , _waitForAllGroupedTimer([=] { showGrouped(); })

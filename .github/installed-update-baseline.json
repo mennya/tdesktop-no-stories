@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "repository": "mennya/tdesktop-no-stories",
+  "contract": "native-feed-envelope-extraction-v1",
+  "installed_anchor": "v7.5.1-b40011",
+  "published_anchor": "v7.5.1-b40011",
+  "anchors": [
+    {
+      "id": "v7.5.1-b40011",
+      "version": "7.5.1",
+      "fork_build": 40011,
+      "source_commit": "c559c0ce9bb97c00c8318d1f702ef08914969cf5",
+      "source_run": 47673254724,
+      "native_checks": 16,
+      "artifact": {
+        "id": 16008322626,
+        "name": "fork-update-verifier-40",
+        "bytes": 11273667,
+        "sha256": "f387cb280208f083606133e3e187644f4ccd1fc9f9dbab0be95faebdff3fc748"
+      },
+      "fixture": {
+        "release_tag": "autopublish-compatibility-v1-c559c0ce",
+        "asset_name": "installed-751-c559-verifier.zip"
+      },
+      "files": [
+        {
+          "name": "test_fork_update.exe",
+          "bytes": 27673088,
+          "sha256": "79bc2f2866a442113b00aca2660f67a49105714d9f8aafd4603583b16890a2ff"
+        }
+      ]
+    }
+  ],
+  "confirmation_ref": "private-receipt:sha256:9d21115c765b5fecf975ae56c42f6ae22fb8938afeb6100c9b4a1819da7a3412"
+}

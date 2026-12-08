@@ -135,11 +135,11 @@ def unpack_artifact(archive, directory):
                     output.write(chunk)
 
 
-def download_artifact(run, kind, destination):
+def download_artifact(run, kind, destination, *, artifact_name=None):
     artifacts = api(f"/repos/{REPOSITORY}/actions/runs/{run['id']}/artifacts?per_page=100")
     if artifacts.get("total_count", 0) > 100:
         raise UpdateError("Too many source artifacts.")
-    name = (("no-stories-windows-x64-production-" if kind == "packages" else "fork-update-verifier-")
+    name = artifact_name or (("no-stories-windows-x64-production-" if kind == "packages" else "fork-update-verifier-")
             + str(run["run_number"]))
     matches = [item for item in artifacts.get("artifacts", []) if item.get("name") == name]
     if len(matches) != 1 or matches[0].get("expired"):
@@ -183,6 +183,7 @@ def emit_outputs(values):
 
 
 def prepare(args):
+    authorize_automatic("stage")
     run = source_run(args.run, args.commit)
     root = Path(__file__).resolve().parents[3]
     if subprocess.run(["git", "merge-base", "--is-ancestor", args.commit, "HEAD"], cwd=root).returncode:
@@ -218,6 +219,72 @@ def verifier(args):
     print(json.dumps(dict(verifier_artifact=artifact["id"], artifact_digest_verified=True)))
 
 
+def automatic_identity():
+    request_id = os.environ.get("AUTO_REQUEST_ID", "")
+    intent_id = os.environ.get("AUTO_INTENT_ID", "")
+    if not request_id and not intent_id:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", request_id) or not re.fullmatch(r"[0-9a-f]{32}", intent_id):
+        raise UpdateError("Exact automatic request and intent identifiers are required together.")
+    return request_id, intent_id
+
+
+def authorize_automatic(phase, directory=None):
+    identity = automatic_identity()
+    if identity is None:
+        return None
+    root = Path(__file__).resolve().parents[3]
+    output = Path("auto-authorization.json")
+    command = [sys.executable, str(root / ".github/scripts/auto_publish_controller.py"),
+               "authorize", "--request-id", identity[0], "--intent-id", identity[1],
+               "--phase", phase, "--output", str(output)]
+    if directory is not None:
+        command.extend(["--signed-directory", str(directory)])
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    result = json.loads(output.read_text(encoding="utf-8"))
+    key = "staging_allowed" if phase == "stage" else "publication_allowed"
+    if result.get("auto_request_id") != identity[0] or result.get("auto_intent_id") != identity[1]:
+        raise UpdateError("Automatic authorization belongs to another request.")
+    if result.get(key) is not True and not (phase == "activate" and result.get("status") == "deferred"):
+        raise UpdateError("Automatic publication is not authorized by the immutable gates.")
+    return result
+
+
+def staged(args):
+    if automatic_identity() is None:
+        raise UpdateError("Reusing staged signed bytes requires a recorded automatic intent.")
+    source_run(args.run, args.commit)
+    if (not re.fullmatch(r"[1-9][0-9]{0,17}", args.stage_run)
+            or not re.fullmatch(r"[1-9][0-9]?", args.stage_attempt)):
+        raise UpdateError("Exact staged workflow run and attempt are required.")
+    run = api(f"/repos/{REPOSITORY}/actions/runs/{args.stage_run}/attempts/{args.stage_attempt}")
+    if (str(run.get("id")) != args.stage_run or str(run.get("run_attempt")) != args.stage_attempt
+            or run.get("head_sha") != args.commit or run.get("head_branch") != "codex/no-stories"
+            or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
+            or run.get("conclusion") != "success" or run.get("path") != ".github/workflows/publish-fork-update.yml"
+            or run.get("repository", {}).get("full_name") != REPOSITORY):
+        raise UpdateError("Staged bytes are not from an exact successful trusted publisher attempt.")
+    download_artifact(run, "staged", args.output, artifact_name="signed-fork-update-" + args.stage_attempt)
+    verify_artifact_checksums(args.output)
+    report = json.loads((args.output / "signing-report.json").read_text(encoding="utf-8"))
+    if report.get("source_sha") != args.commit or str(report.get("source_run")) != args.run:
+        raise UpdateError("Staged signed bytes belong to another production run.")
+    authorize_automatic("activate", args.output)
+    release = report["release"]
+    emit_outputs(dict(source_run=args.run, source_sha=args.commit, tag=release["tag"], build=release["build"]))
+
+
+def automatic_result(args, status):
+    identity = automatic_identity()
+    if identity is None:
+        return
+    root = Path(__file__).resolve().parents[3]
+    subprocess.run([sys.executable, str(root / ".github/scripts/auto_publish_evidence.py"),
+                    "result", "--directory", str(args.directory), "--request-id", identity[0],
+                    "--intent-id", identity[1], "--source-commit", args.commit, "--status", status,
+                    "--output", "auto-publication-result.json"], check=True, stdout=subprocess.DEVNULL)
+
+
 def require_native_job():
     current = os.environ.get("GITHUB_RUN_ID", "")
     head = os.environ.get("GITHUB_SHA", "")
@@ -237,6 +304,11 @@ def require_native_job():
 
 
 def publish(args):
+    identity = automatic_identity()
+    if args.mode == "activate-existing" and identity is None:
+        raise UpdateError("Activating staged bytes requires an automatic release intent.")
+    if identity is not None and args.mode == "publish":
+        raise UpdateError("Automatic activation must reuse the exact previously staged signed bytes.")
     require_native_job()
     verify_artifact_checksums(args.directory)
     report = json.loads((args.directory / "signing-report.json").read_text())
@@ -263,7 +335,7 @@ def publish(args):
         if target.get("type") != "commit" or target.get("sha") != args.commit:
             raise UpdateError("Existing release tag points to another commit; it was not changed.")
     latest = api(f"/repos/{REPOSITORY}/releases/latest", missing_ok=True)
-    if args.mode == "publish" and latest and latest.get("tag_name") != tag:
+    if args.mode in ("publish", "activate-existing") and latest and latest.get("tag_name") != tag:
         match = re.fullmatch(r"fork-v([0-9]+\.[0-9]+\.[0-9]+)-b([0-9]+)", latest.get("tag_name", ""))
         if not match or (version_base(match[1]), int(match[2])) >= (base, build):
             raise UpdateError("Publication would replace an unknown or newer latest release.")
@@ -272,11 +344,32 @@ def publish(args):
         expected = {p.name: "sha256:" + sha256(p) for p in args.directory.iterdir() if p.is_file()}
         actual = {p["name"]: p.get("digest") for p in existing.get("assets", [])}
         if actual == expected:
+            if identity is not None:
+                raise UpdateError("Automatic release is already public; reconcile it read-only before another action.")
             print(json.dumps(dict(tag=tag, already_published=True, mutated=False)))
             return
         raise UpdateError("Published release is immutable; no assets were changed.")
     if existing and existing.get("target_commitish") != args.commit:
         raise UpdateError("Draft release belongs to another source commit.")
+    if args.mode == "activate-existing":
+        if not existing or existing.get("draft") is not True:
+            raise UpdateError("Automatic activation requires an existing staged draft.")
+        expected = {p.name: "sha256:" + sha256(p) for p in args.directory.iterdir() if p.is_file()}
+        actual = {p["name"]: p.get("digest") for p in existing.get("assets", [])}
+        if actual != expected:
+            raise UpdateError("Staged draft assets changed; they were not replaced.")
+        # Last possible check: a queued job can cross the Amsterdam boundary.
+        decision = authorize_automatic("activate", args.directory)
+        if decision.get("publication_allowed") is not True:
+            automatic_result(args, "deferred")
+            print(json.dumps(dict(tag=tag, deferred=True, mutated=False)))
+            return
+        subprocess.run(["gh", "release", "edit", tag, "--repo", REPOSITORY, "--draft=false", "--latest"], check=True)
+        automatic_result(args, "published")
+        print(json.dumps(dict(tag=tag, published=True)))
+        return
+    if identity is not None:
+        authorize_automatic("stage")
     notes = Path("release-notes.txt")
     notes.write_text(
         f"Personal Windows x64 fork, Telegram {version}, fork build {build}.\n\n"
@@ -302,21 +395,25 @@ def publish(args):
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "verifier", "publish"):
+    for name in ("prepare", "verifier", "publish", "staged"):
         command = commands.add_parser(name)
         command.add_argument("--run", required=True)
         command.add_argument("--commit", required=True)
         if name == "prepare":
             command.add_argument("--build", type=int)
             command.add_argument("--output", type=Path, default=Path("signed-release"))
+        elif name == "staged":
+            command.add_argument("--stage-run", required=True)
+            command.add_argument("--stage-attempt", required=True)
+            command.add_argument("--output", type=Path, default=Path("signed-release"))
         elif name == "verifier":
             command.add_argument("--output", type=Path, default=Path("native-verifier"))
         else:
             command.add_argument("--directory", type=Path, default=Path("signed-release"))
-            command.add_argument("--mode", choices=("stage", "publish"), default="stage")
+            command.add_argument("--mode", choices=("stage", "publish", "activate-existing"), default="stage")
     args = parser.parse_args()
     try:
-        {"prepare": prepare, "verifier": verifier, "publish": publish}[args.command](args)
+        {"prepare": prepare, "verifier": verifier, "publish": publish, "staged": staged}[args.command](args)
     except (UpdateError, OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         # No raw API responses, signed URLs, headers, environment or key data.
         print("Fork update publication failed: " + (str(error) if isinstance(error, UpdateError)

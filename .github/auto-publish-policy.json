@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "telegram-patch-autopublish-v1",
+  "repository": "mennya/tdesktop-no-stories",
+  "upstream_repository": "telegramdesktop/tdesktop",
+  "release_branch": "codex/no-stories",
+  "channel": "windows-x64",
+  "series": [7, 5],
+  "initial_upstream_tag": "v7.5.1",
+  "initial_upstream_sha": "ba156448df18114601c1ede75cfc7a654a553ed1",
+  "initial_installed_anchor": {
+    "source_sha": "c559c0ce9bb97c00c8318d1f702ef08914969cf5",
+    "tag": "v7.5.1",
+    "fork_build": 40011,
+    "verifier_sha256": "79bc2f2866a442113b00aca2660f67a49105714d9f8aafd4603583b16890a2ff",
+    "confirmation_ref": "private-receipt:sha256:9d21115c765b5fecf975ae56c42f6ae22fb8938afeb6100c9b4a1819da7a3412"
+  },
+  "minimum_age_hours": 48,
+  "activation_timezone": "Europe/Amsterdam",
+  "activation_start_hour": 3,
+  "activation_end_hour": 6,
+  "evidence_max_age_seconds": 900,
+  "required_checks": ["candidate_push", "verification_packages", "startup", "fork_features", "production", "production_packages", "signature_native", "installed_client"],
+  "owner_authorization_ref": "private-receipt:sha256:a5892b4f7419801c4c83f4f6043143adb12e4677b503c8e4d4ea77b420bc0f06"
+}

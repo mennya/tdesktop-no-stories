@@ -36,7 +36,8 @@ jobs:
         github.event.workflow_run.head_branch == 'codex/no-stories' &&
         (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch') &&
         (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure') &&
-        vars.TELEGRAM_AUTO_PREPARE_ENABLED == 'true'))
+        vars.TELEGRAM_AUTO_PREPARE_ENABLED == 'true' &&
+        vars.TELEGRAM_AUTO_PUBLISH_ENABLED != 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

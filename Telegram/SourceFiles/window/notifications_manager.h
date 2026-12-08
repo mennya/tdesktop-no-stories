@@ -106,6 +106,9 @@ public:
 
 	void checkDelayed();
 	void schedule(Data::ItemNotification notification);
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+	[[nodiscard]] int forkAcceptancePendingCount() const;
+#endif
 	void clearFromTopic(not_null<Data::ForumTopic*> topic);
 	void clearFromSublist(not_null<Data::SavedSublist*> sublist);
 	void clearFromHistory(not_null<History*> history);

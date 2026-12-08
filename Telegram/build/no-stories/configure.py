@@ -14,6 +14,9 @@ def main():
     kind = os.environ.get("BUILD_KIND", "production")
     if kind not in ("production", "verification"):
         sys.exit("Unknown BUILD_KIND.")
+    features = os.environ.get("FORK_FEATURE_ACCEPTANCE", "false")
+    if features not in ("true", "false") or (features == "true" and kind != "verification"):
+        sys.exit("Feature acceptance is available only in an explicit verification build.")
     api_id = os.environ.get("TDESKTOP_API_ID", "")
     api_hash = os.environ.get("TDESKTOP_API_HASH", "")
     if kind == "production":
@@ -57,6 +60,9 @@ def main():
             f"-DTDESKTOP_FORK_BUILD_COUNTER={counter}",
             "-DTDESKTOP_BUILD_UPDATE_TESTS=ON",
             "-DDESKTOP_APP_DISABLE_CRASH_REPORTS=ON",
+            "-DTDESKTOP_RELEASE_TEST_HARNESS=" + ("ON" if features == "true" else "OFF"),
+            "-DTDESKTOP_FORK_FEATURE_ACCEPTANCE=" + ("ON" if features == "true" else "OFF"),
+            *(["-DDESKTOP_APP_ENABLE_LTO=OFF"] if features == "true" else []),
         ], cwd=root / "Telegram", check=True)
     finally:
         cache.unlink(missing_ok=True)
