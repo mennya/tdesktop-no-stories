@@ -116,6 +116,22 @@ def repository():
     return value
 
 
+def installed_baseline_migration(config):
+    """One explicitly adopted owner confirmation; never infer installation."""
+    value = config.get("installed_baseline_migration")
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value) != {"from_tag", "to_tag", "confirmation_ref"}
+            or not isinstance(value["from_tag"], str) or not isinstance(value["to_tag"], str)
+            or not version(value["from_tag"]) or not version(value["to_tag"])
+            or version(value["from_tag"]) >= version(value["to_tag"])
+            or value["to_tag"] != config["installed_tag"]
+            or not isinstance(value["confirmation_ref"], str)
+            or not re.fullmatch(r"private-receipt:sha256:[0-9a-f]{64}", value["confirmation_ref"])):
+        raise WatchError("INVALID_INSTALLED_BASELINE_MIGRATION")
+    return value
+
+
 class Store:
     def __init__(self, http, config):
         self.http = http
@@ -128,8 +144,15 @@ class Store:
         try:
             state = json.loads(base64.b64decode(result["content"]))
             self.sha = result["sha"]
-            if state["schema"] != 1 or state["installed_tag"] != self.config["installed_tag"]:
+            if state["schema"] != 1:
                 raise ValueError()
+            if state["installed_tag"] != self.config["installed_tag"]:
+                migration = installed_baseline_migration(self.config)
+                if migration is None or state["installed_tag"] != migration["from_tag"]:
+                    raise ValueError()
+                # Preserve all fields and the original CAS SHA. A later normal
+                # save persists the adopted fact; this GET never resets state.
+                state["installed_tag"] = migration["to_tag"]
             for field in ("reviewed", "outbox", "failures"):
                 if not isinstance(state[field], dict):
                     raise ValueError()
@@ -618,6 +641,7 @@ def load_config(path):
                 or config["state_branch"] != "codex/release-watch-state"
                 or type(config["max_model_calls"]) is not int or not 1 <= config["max_model_calls"] <= 6):
             raise ValueError()
+        installed_baseline_migration(config)
         return config
     except (OSError, ValueError, TypeError, KeyError):
         raise WatchError("INVALID_CONFIG") from None

@@ -63,39 +63,68 @@ real message, phone login or server mutation.
 
 | Area | Required behavior with actual production components | Current evidence |
 | --- | --- | --- |
-| Stories | A synthetic account with story data has no story strip, add-story control, story avatar ring or story context entry in dialogs/profile/menu; normal avatar and live-stream actions still work. | No actual application fixture. `test_stories_content` tests upstream story ordering; it does not prove hiding. |
-| Strict mute | Toggle through the real menu; new incoming synthetic message/mention/reaction/call produces no toast, sound, badge or reorder. Raw unread state remains unchanged; unmuting restores normal attention. | Extracted shipping methods execute with mocked dependencies; no Qt/native notification integration. |
-| Avatars | Actual chat/profile/menu widgets show initials for a person's remote photo and show an explicit personal photo; same-ID replace/remove, late download and warm-cache transitions do not leak old pixels. Exempt self/bot/service/group photos still render. | Avatar model uses synthetic `QImage`, `PeerData` and session; no actual painting/widget evidence. |
-| Account isolation | Two synthetic accounts with the same peer ID keep strict-mute settings and personal-photo/cache state separate; switching accounts and restarting preserves each account's own policy, with no cross-account pixels or settings. | No actual two-account/Storage::Account fixture. |
+| Stories | A synthetic account with story data has no story strip, add-story control, story avatar ring or story context entry in dialogs/profile/menu; normal avatar and live-stream actions still work. | A full-application fork scenario now reuses the actual test harness; hosted compilation/runtime and its complete story/profile/menu/ring matrix are still pending. The separate `test_stories_content` only tests upstream ordering. |
+| Strict mute | Toggle through the real menu; new incoming synthetic message/mention/reaction/call produces no toast, sound, badge or reorder. Raw unread state remains unchanged; unmuting restores normal attention. | The new native scenario drives the real menu/confirmation, unread projection, order and notification scheduler; actual Call/Panel integration has been added. Hosted execution and remaining mention coverage are pending. |
+| Avatars | Actual chat/profile/menu widgets show initials for a person's remote photo and show an explicit personal photo; same-ID replace/remove, late download and warm-cache transitions do not leak old pixels. Exempt self/bot/service/group photos still render. | The new native scenario uses actual UserData/PeerData, QImage painting and UserpicButton pixels, with exemptions and cache transitions. Hosted execution and complete profile/menu coverage are pending. |
+| Account isolation | Two synthetic accounts with the same peer ID keep strict-mute settings and personal-photo/cache state separate; switching accounts and restarting preserves each account's own policy, with no cross-account pixels or settings. | The new native scenario creates two real Test-environment Accounts/Sessions and uses actual Storage::Account; a second process checks stored policies. Hosted execution is pending. |
 
 The current full Release build and isolated package startup remain useful separate
 gates. They cannot fill these feature rows.
 
-### Concrete missing test seam
+### Current implementation and remaining acceptance
 
-`Dialogs::Widget` constructs its story list using
-`Core::ForkSettings::kStoriesEnabled`, but also constructs `InnerWidget`, session
-filters and real data/story subscriptions. `Ui::UserpicButton` needs real
-`PeerData`/`Data::Session`, and its session-driven form needs
-`Window::SessionController`. `Main::StrictMute` reads encrypted account preferences
-through `Main::Session::local()` during construction. `Main::Session` constructs
-`ApiWrap`, MTProto download/upload, storage/data and other account subsystems;
-there is no offline synthetic-account constructor or fixture in this tree.
+The existing integration harness lives in `Telegram/SourceFiles/test/` (singular).
+It already has application startup hooks, a Runner, real Qt widget discovery,
+actual confirmation-button input, disposable-copy markers and completion logs.
+The fork's conditional scenario reuses these facilities; no second application
+startup hook or miniature replacement widget was introduced. The ordinary
+`test_scenario.cpp` remains a no-op unless the fork feature option is enabled.
 
-The next implementation is a test-only no-network Account/Session factory using
-temporary account-local storage, synthetic peers/histories/photos and the actual
-Qt dialogs/profile/menu widgets. It must drive real widgets/events, assert visible
-state/rendered pixels and side-effect sinks, and exercise two accounts and restart.
-It must use the shipping production paths, without replacing them with miniature
-widget implementations or treating source searches as acceptance. Compile the
-fixture on the isolated Windows runner and require it as a distinct exact-source
-gate. Any test-only entry point must be absent from production binaries.
+The POC is in `SourceFiles/tests/fork_feature_acceptance.cpp`. It creates real
+Test-environment Account/Session objects with synthetic users and peers via the
+existing public Account API. It uses real account-local storage, real data
+providers and actual Qt widgets. The call checks feed synthetic incoming updates
+through the real Calls::Instance/Call/Panel route; guarded test-only observation
+and event seams expose waiting-track/sound decisions and feed ordinary call state
+transitions without connecting a call or requesting a microphone/camera.
 
-A VM GUI alternative also needs a verified dedicated task context, current GUI
-capability/application permissions and an isolated synthetic test profile. SSH
-reachability and historical GUI receipts establish none of those current facts.
-The primary PC and personal Telegram profiles are outside this acceptance path.
+The dedicated CMake option `TDESKTOP_FORK_FEATURE_ACCEPTANCE` defaults OFF and
+requires Windows, test credentials, the Release harness and LTO disabled. Configure
+verification with `FORK_FEATURE_ACCEPTANCE=true`; production configuration refuses
+this setting. The existing `Telegram` Release target embeds an exact Git source
+SHA and a test-only marker only in that test configuration.
 
-**Activation remains blocked until this genuine feature fixture passes.** Do not
-replace it with a fixed green status, manually supplied proof field or empty-profile
-intro-screen smoke test.
+The trusted driver `Telegram/build/no-stories/check_feature_acceptance.py` refuses
+the primary PC before network, firewall or process operations. On the hosted runner
+it copies the test-only executable and DLL/RCC dependencies into fresh owned
+portable profiles, never an account profile. It installs and reads back outbound
+block rules for those exact executable paths, checks the firewall service/profiles,
+and compares successful parent TCP controls against an actual denied child TCP
+probe before synthetic data is created. Children receive private profile/TEMP
+paths and no token or signing key. Seed/restart share one disposable portable
+profile; a forced-failure phase uses a different empty profile. Cleanup removes
+only those task-owned rules and the validated owned task directory.
+
+Each phase must produce its complete native matrix and TEST_COMPLETE, with no
+N/A/skipped cases. Positive phases require zero failures. The forced-failure phase
+must fail solely on its explicit tripwire. The wrapper binds native compiled-source
+SHA, producer run/attempt/workflow SHA and unchanged executable hashes. It retains
+only small derived receipts, not profiles or raw logs. The aggregate publishes
+five feature-case results and the actual controls for story-widget presence,
+unmuted attention, personal-photo pixels and failed-receipt rejection. It does not
+invent a separate mutation control for every aggregate feature.
+
+CLI in the trusted Windows verification job:
+
+```text
+python Telegram/build/no-stories/check_feature_acceptance.py --executable out/Release/Telegram.exe --expected-commit FULL40 --output feature-evidence/fork-feature-acceptance.json --launch
+```
+
+This remains a POC pending actual hosted compilation and execution. All wide
+mandatory rows above retain their requirements. In particular, actual story data,
+profile/menu/ring/add-story behavior and mention/call/avatar variants must be
+covered by genuine executed native checks, rather than silently inferred from a
+narrower control. Queue suppression alone does not establish acoustic measurements
+or Windows toast rendering. Controller unit tests do not establish native GUI
+success. Automatic publication remains fail closed until every required feature
+and compatibility gate passes for the exact candidate.

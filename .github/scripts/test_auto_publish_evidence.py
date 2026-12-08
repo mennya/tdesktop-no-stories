@@ -76,10 +76,10 @@ def native_lzma(data):
     return bytes([93]) + struct.pack("<II", 4 * 1024 * 1024, len(data)) + output
 
 
-def package(directory, counter):
+def package(directory, counter, version="7.5.2"):
     import zipfile
     tools = evidence.tools
-    version, base = "7.5.2", 7005002
+    base = tools.version_base(version)
     files = {"Telegram.exe": pe(counter), "Updater.exe": pe(counter, b"updater"),
              "modules/x64/TelegramWidgetHelper.exe": pe(counter, b"widget"), "LICENSE": b"Fixture license"}
     info = {"version": version, "commit": COMMIT, "platform": "windows-x64", "configuration": "Release",

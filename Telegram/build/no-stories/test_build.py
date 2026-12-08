@@ -11,10 +11,12 @@ import unittest
 from build import (
     PERSONAL_AVATAR_SOURCES,
     FORK_UPDATE_SOURCES,
+    FORK_FEATURE_FIXTURE_SOURCES,
     STRICT_MUTE_SOURCES,
     compiler_output,
     personal_avatar_targets,
     fork_update_targets,
+    fork_feature_fixture_targets,
     release_object_targets,
     strict_mute_targets,
     validate_compiler_paths,
@@ -136,6 +138,20 @@ class StrictMuteSelectionTests(ObjectSelectionTests):
     select = staticmethod(strict_mute_targets)
 
 
+class ForkFeatureFixtureSelectionTests(unittest.TestCase):
+    def test_exact_release_fixtures_are_selected_before_the_whole_app(self):
+        build = PureWindowsPath("C:/fixture/out")
+        entries = [{"directory": str(build), "file": str(build.parent / source),
+            "output": f"CMakeFiles/Telegram.dir/Release/fixture{index}.obj"}
+            for index, source in enumerate(FORK_FEATURE_FIXTURE_SOURCES)]
+        entries.append({"directory": str(build), "file": "C:/fixture/Telegram/SourceFiles/unrelated.cpp",
+            "output": "CMakeFiles/Telegram.dir/Release/unrelated.obj"})
+        self.assertEqual(fork_feature_fixture_targets(entries, build), [e["output"] for e in entries[:2]])
+        for missing in range(2):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "found 0"):
+                fork_feature_fixture_targets([e for i, e in enumerate(entries) if i != missing], build)
+
+
 class ForkUpdateSelectionTests(ObjectSelectionTests):
     sources = FORK_UPDATE_SOURCES
     select = staticmethod(fork_update_targets)
@@ -177,7 +193,7 @@ def ninja_fixture(mode):
     with tempfile.TemporaryDirectory(prefix="telegram object targets-") as directory:
         root = Path(directory).resolve()
         build = root / "out"
-        sources = tuple(dict.fromkeys(PERSONAL_AVATAR_SOURCES + STRICT_MUTE_SOURCES + FORK_UPDATE_SOURCES))
+        sources = tuple(dict.fromkeys(PERSONAL_AVATAR_SOURCES + STRICT_MUTE_SOURCES + FORK_UPDATE_SOURCES + FORK_FEATURE_FIXTURE_SOURCES))
         for index, relative in enumerate(sources):
             source = root / relative
             source.parent.mkdir(parents=True, exist_ok=True)
@@ -211,6 +227,7 @@ def ninja_fixture(mode):
             ("personal avatars", personal_avatar_targets),
             ("strict mute", strict_mute_targets),
             ("fork updater", fork_update_targets),
+            ("fork feature fixtures", fork_feature_fixture_targets),
         ):
             targets = selector(entries, build)
             subprocess.run([
@@ -243,7 +260,7 @@ def main():
     args = parser.parse_args()
     suite = unittest.TestSuite(
         unittest.defaultTestLoader.loadTestsFromTestCase(case)
-        for case in (ObjectSelectionTests, StrictMuteSelectionTests, ForkUpdateSelectionTests, SourceSelectionTests)
+        for case in (ObjectSelectionTests, StrictMuteSelectionTests, ForkUpdateSelectionTests, ForkFeatureFixtureSelectionTests, SourceSelectionTests)
     )
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     if not result.wasSuccessful():

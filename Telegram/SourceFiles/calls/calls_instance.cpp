@@ -457,6 +457,9 @@ not_null<Media::Audio::Track*> Instance::ensureSoundLoaded(
 }
 
 void Instance::playSoundOnce(const QString &key) {
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+	++_forkAcceptanceSoundEvents;
+#endif
 	ensureSoundLoaded(key)->playOnce();
 }
 
@@ -479,6 +482,12 @@ void Instance::destroyCall(not_null<Call*> call) {
 		Core::App().quitPreventFinished();
 	}
 }
+
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+void Instance::forkAcceptanceCreateOutgoing(not_null<UserData*> user) {
+	createCall(user, Call::Type::Outgoing, {});
+}
+#endif
 
 void Instance::createCall(
 		not_null<UserData*> user,

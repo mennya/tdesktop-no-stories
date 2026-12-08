@@ -1,8 +1,13 @@
 {
   "schema": 1,
-  "installed_tag": "v7.3.3",
-  "installed_commit": "e588ca303d0f263fa74e61b0244720128003b948",
+  "installed_tag": "v7.5.1",
+  "installed_commit": "ba156448df18114601c1ede75cfc7a654a553ed1",
   "model": "gpt-6-luna",
   "state_branch": "codex/release-watch-state",
-  "max_model_calls": 6
+  "max_model_calls": 6,
+  "installed_baseline_migration": {
+    "from_tag": "v7.3.3",
+    "to_tag": "v7.5.1",
+    "confirmation_ref": "private-receipt:sha256:9d21115c765b5fecf975ae56c42f6ae22fb8938afeb6100c9b4a1819da7a3412"
+  }
 }

@@ -102,6 +102,14 @@ public:
 		not_null<Window::SessionController*> controller,
 		Layout layout);
 
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+	struct ForkStoryAcceptanceSnapshot {
+		bool storiesListPresent = false;
+		QWidget *addStoryButton = nullptr;
+	};
+	[[nodiscard]] ForkStoryAcceptanceSnapshot forkStoryAcceptanceSnapshot() const;
+#endif
+
 	// When resizing the widget with top edge moved up or down and we
 	// want to add this top movement to the scroll position, so inner
 	// content will not move.

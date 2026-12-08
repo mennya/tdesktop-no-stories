@@ -12,6 +12,12 @@ PERSONAL_AVATAR_SOURCES = (
     "Telegram/SourceFiles/ui/peer/userpic_policy.cpp",
 )
 
+FORK_FEATURE_FIXTURE_SOURCES = (
+    "Telegram/SourceFiles/tests/fork_feature_acceptance.cpp",
+    "Telegram/SourceFiles/tests/fork_story_acceptance.cpp",
+)
+
+
 FORK_UPDATE_SOURCES = (
     "Telegram/SourceFiles/settings/sections/settings_advanced.cpp",
     "Telegram/SourceFiles/core/update_checker.cpp",
@@ -122,6 +128,10 @@ def fork_update_targets(entries, build):
     return release_object_targets(entries, build, FORK_UPDATE_SOURCES)
 
 
+def fork_feature_fixture_targets(entries, build):
+    return release_object_targets(entries, build, FORK_FEATURE_FIXTURE_SOURCES)
+
+
 def strict_mute_targets(entries, build):
     return release_object_targets(entries, build, STRICT_MUTE_SOURCES)
 
@@ -206,6 +216,7 @@ def main():
         "personal-avatar-objects",
         "strict-mute-objects",
         "fork-update-objects",
+        "fork-feature-fixture-objects",
         "changed-objects",
     ), default="Telegram")
     parser.add_argument("--base-commit")
@@ -218,6 +229,7 @@ def main():
         "personal-avatar-objects": personal_avatar_targets,
         "strict-mute-objects": strict_mute_targets,
         "fork-update-objects": fork_update_targets,
+        "fork-feature-fixture-objects": fork_feature_fixture_targets,
     }
     if args.target == "changed-objects":
         paths = changed_paths(root, args.base_commit)

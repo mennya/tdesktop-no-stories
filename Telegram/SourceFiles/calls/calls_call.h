@@ -174,6 +174,11 @@ public:
 		return _state.value();
 	}
 
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+	void forkAcceptanceInjectState(State state);
+	[[nodiscard]] bool forkAcceptanceWaitingTrack() const;
+#endif
+
 	[[nodiscard]] rpl::producer<Error> errors() const {
 		return _errors.events();
 	}

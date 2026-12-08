@@ -46,8 +46,17 @@ stay quiet. The monitor persists eligible source decisions in a separate
 preparation ledger and uploads a manifest bound to that exact run attempt.
 When enabled, [automatic preparation](automatic-preparation.md) consumes this
 manifest in a separate workflow, prepares a candidate and requests verification.
-Publication remains owner-confirmed. The installed baseline changes only after
-the owner confirms installation.
+The general preparation path remains owner-confirmed. The separate opt-in
+[strict publication path](automatic-publication.md) can publish its adopted
+class after all machine gates pass; model-prepared candidates do not enter it.
+The installed baseline changes only after the owner confirms installation.
+
+The adopted installed baseline is 7.5.1 (owner-confirmed fork build 40011).
+An explicit 7.3.3-to-7.5.1 migration carries an opaque private confirmation
+receipt. Loading old state changes only its installed tag in memory, retaining
+all review/outbox/preparation/publication fields and the original CAS SHA.
+The next normal save persists that fact. Unknown or future mismatches still
+fail; automatic publication never advances the installed baseline.
 
 ## Credentials and state
 

@@ -560,5 +560,54 @@ class NightWindowTests(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
 
+class InstalledBaselineMigrationTests(unittest.TestCase):
+    def config(self):
+        value = dict(CONFIG, installed_tag="v7.5.1")
+        value["installed_baseline_migration"] = {"from_tag": "v7.3.3", "to_tag": "v7.5.1",
+            "confirmation_ref": "private-receipt:sha256:" + "a" * 64}
+        return value
+
+    def load(self, value, config):
+        response = {"content": watch.base64.b64encode(json.dumps(value).encode()).decode(), "sha": "b" * 40}
+        http = FakeHttp([(response, {})])
+        with patch.dict(os.environ, ENV):
+            store = watch.Store(http, config)
+            loaded = store.load()
+        return loaded, store, http
+
+    def test_confirmed_install_preserves_all_fields_and_cas_sha(self):
+        value = state()
+        value.update(reviewed={"r": {"fingerprint": "one"}}, outbox={"n": {"status": "sending"}},
+            failures={"f": "uncertain"}, preparations={"claim": {"status": "active"}},
+            auto_publication_v1={"unknown": {"intent": "keep"}}, future_field=[1, 2, 3])
+        expected = dict(value, installed_tag="v7.5.1")
+        loaded, store, http = self.load(value, self.config())
+        self.assertEqual(loaded, expected)
+        self.assertEqual(value["installed_tag"], "v7.3.3")
+        self.assertEqual(store.sha, "b" * 40)
+        self.assertEqual(len(http.calls), 1)  # GET only, no implicit state write.
+        http.responses.append(({"content": {"sha": "c" * 40}}, {}))
+        with patch.dict(os.environ, ENV):
+            store.save(loaded)
+        payload = http.calls[-1][0][3]
+        self.assertEqual(payload["sha"], "b" * 40)
+        self.assertEqual(json.loads(watch.base64.b64decode(payload["content"])), expected)
+
+    def test_other_baselines_and_unconfirmed_publications_cannot_advance_install(self):
+        for tag in ("v7.4.0", "v7.5.2"):
+            with self.subTest(tag=tag), self.assertRaises(watch.WatchError):
+                self.load(dict(state(), installed_tag=tag), self.config())
+        with self.assertRaises(watch.WatchError):
+            self.load(state(), dict(CONFIG, installed_tag="v7.5.1"))
+
+    def test_requires_exact_target_and_opaque_confirmation_ref(self):
+        for change in ({"to_tag": "v7.5.2"}, {"confirmation_ref": "assistant said approved"},
+                       {"from_tag": "v7.6.0"}, {"unexpected": True}):
+            config = self.config()
+            config["installed_baseline_migration"].update(change)
+            with self.subTest(change=change), self.assertRaises(watch.WatchError):
+                watch.installed_baseline_migration(config)
+
+
 if __name__ == "__main__":
     unittest.main()

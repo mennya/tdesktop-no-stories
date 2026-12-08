@@ -219,6 +219,15 @@ QImage CommunityAddChatNarrowButton::prepareRippleMask() const {
 
 const char kOptionForumHideChatsList[] = "forum-hide-chats-list";
 
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+Widget::ForkStoryAcceptanceSnapshot Widget::forkStoryAcceptanceSnapshot() const {
+	return {
+		.storiesListPresent = (_stories != nullptr),
+		.addStoryButton = _addStory ? _addStory->entity() : nullptr,
+	};
+}
+#endif
+
 Widget::Widget(
 	QWidget *parent,
 	not_null<Window::SessionController*> controller,

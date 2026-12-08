@@ -148,12 +148,15 @@ jobs:
           $nativeOutput
 
       - name: Export the immutable installed and last-published compatibility anchors
-        if: inputs.auto_request_id != ''
         run: |
-          python .github/scripts/auto_publish_controller.py baseline --request-id $env:AUTO_REQUEST_ID --intent-id $env:AUTO_INTENT_ID --output trusted-baseline.json
+          $baselineArgs = @()
+          if ($env:AUTO_REQUEST_ID -or $env:AUTO_INTENT_ID) {
+            if (-not $env:AUTO_REQUEST_ID -or -not $env:AUTO_INTENT_ID) { throw 'Both automatic identity fields are required together.' }
+            $baselineArgs += @('--request-id', $env:AUTO_REQUEST_ID, '--intent-id', $env:AUTO_INTENT_ID)
+          }
+          python .github/scripts/auto_publish_controller.py baseline @baselineArgs --output trusted-baseline.json
           if ($LASTEXITCODE -ne 0) { throw 'Trusted compatibility baseline is unavailable.' }
       - name: Verify the new signed bytes with installed and published native updaters
-        if: inputs.auto_request_id != ''
         run: |
           python Telegram/build/no-stories/verify_installed_compatibility.py --baseline trusted-baseline.json --directory signed-release --commit $env:SOURCE_COMMIT --output installed-compatibility.json
           if ($LASTEXITCODE -ne 0) { throw 'Installed-client compatibility rejected the signed update.' }

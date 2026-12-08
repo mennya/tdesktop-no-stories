@@ -20,5 +20,7 @@ if (TDESKTOP_FORK_FEATURE_ACCEPTANCE)
     PRIVATE
         tests/fork_feature_acceptance.cpp
         tests/fork_feature_acceptance.h
+        tests/fork_story_acceptance.cpp
+        tests/fork_story_acceptance.h
     )
 endif()

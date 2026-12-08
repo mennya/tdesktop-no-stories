@@ -159,6 +159,27 @@ public:
 
 	rpl::producer<int> desiredHeightValue() const override;
 
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+	// Observation only: the native acceptance fixture drives this actual widget.
+	// No setter, alternate decision path or synthetic replacement renderer.
+	struct ForkStoryAcceptanceSnapshot {
+		PeerData *peer = nullptr;
+		QWidget *userpicButton = nullptr;
+		QRect userpicGeometry;
+		bool profileSource = false;
+		bool hasOutline = false;
+		bool liveOutline = false;
+		int outlineSegments = 0;
+		int photoRequests = 0;
+		int storyRequests = 0;
+		bool lastStoryLiveOnly = false;
+	};
+	[[nodiscard]] ForkStoryAcceptanceSnapshot forkStoryAcceptanceSnapshot() const;
+	void forkStoryAcceptanceFillMenu(
+		not_null<Window::SessionController*> controller,
+		const Ui::Menu::MenuCallback &addAction);
+#endif
+
 protected:
 	void resizeEvent(QResizeEvent *e) override;
 	void paintEvent(QPaintEvent *e) override;
@@ -410,6 +431,11 @@ private:
 	std::vector<Ui::OutlineSegment> _storySegments;
 	bool _hasStories = false;
 	bool _hasLiveStories = false;
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+	int _forkStoryPhotoRequests = 0;
+	int _forkStoryOpenRequests = 0;
+	bool _forkStoryLastLiveOnly = false;
+#endif
 	Api::Boosts *_boostsApi = nullptr;
 	std::optional<Data::BoostStatus> _boostsStatus;
 	rpl::variable<bool> _storyBoostsLoading = false;

@@ -1873,11 +1873,18 @@ Fn<void()> TopBar::setupUserpicButton(
 					}
 				}
 			} else if (_hasStories) {
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+				++_forkStoryOpenRequests;
+				_forkStoryLastLiveOnly = !Core::ForkSettings::kStoriesEnabled;
+#endif
 				controller->openPeerStories(
 					_peer->id,
 					std::nullopt,
 					!Core::ForkSettings::kStoriesEnabled);
 			} else {
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+				++_forkStoryPhotoRequests;
+#endif
 				openPhoto();
 			}
 		}
@@ -3305,6 +3312,29 @@ void TopBar::updateButtonsColorOverride() {
 	apply(_tabSearchToggle ? _tabSearchToggle->entity() : nullptr);
 	apply(_tabGroupToggle ? _tabGroupToggle->entity() : nullptr);
 }
+
+#if defined(TDESKTOP_RELEASE_TEST_HARNESS) && defined(TDESKTOP_FORK_FEATURE_ACCEPTANCE)
+TopBar::ForkStoryAcceptanceSnapshot TopBar::forkStoryAcceptanceSnapshot() const {
+	return {
+		.peer = _peer,
+		.userpicButton = _userpicButton.get(),
+		.userpicGeometry = userpicGeometry(),
+		.profileSource = (_source == Source::Profile),
+		.hasOutline = _hasStories && !_storySegments.empty(),
+		.liveOutline = _hasLiveStories,
+		.outlineSegments = int(_storySegments.size()),
+		.photoRequests = _forkStoryPhotoRequests,
+		.storyRequests = _forkStoryOpenRequests,
+		.lastStoryLiveOnly = _forkStoryLastLiveOnly,
+	};
+}
+
+void TopBar::forkStoryAcceptanceFillMenu(
+		not_null<Window::SessionController*> controller,
+		const Ui::Menu::MenuCallback &addAction) {
+	fillTopBarMenu(controller, addAction);
+}
+#endif
 
 void TopBar::showTopBarMenu(
 		not_null<Window::SessionController*> controller,

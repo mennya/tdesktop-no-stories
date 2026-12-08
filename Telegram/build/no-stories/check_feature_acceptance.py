@@ -27,9 +27,12 @@ REPOSITORY = "mennya/tdesktop-no-stories"
 MARKER = "TDESKTOP_FORK_FEATURE_ACCEPTANCE_ONLY"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 COMMON = {"fixture_isolated", "network_denied", "stories_hidden", "strict_mute_menu",
-          "strict_mute_attention", "strict_mute_notifications", "personal_avatars",
-          "avatar_late_completion", "account_isolation"}
+          "strict_mute_attention", "strict_mute_mentions", "strict_mute_notifications", "personal_avatars",
+          "avatar_late_completion", "avatar_exemptions", "profile_avatar_pixels", "strict_mute_calls", "account_isolation",
+          "stories_fixture_data", "stories_dialogs_hidden", "stories_context_hidden", "stories_profile_hidden",
+          "stories_userpic_ring", "stories_self_profile_hidden", "stories_normal_userpic", "stories_live_stream_route"}
 CONTROLS = {"unmuted_attention", "personal_photo_pixels", "actual_stories_widget"}
+NATIVE_CONTROLS = CONTROLS | {"incoming_call_rings", "stories_live_ring_positive", "stories_normal_avatar_positive"}
 AGGREGATE = {"stories_hidden", "strict_mute", "personal_avatars", "account_isolation", "restart_persistence"}
 MAX_BINARY = 512 * 1024 * 1024
 MAX_JSON = 128 * 1024
@@ -91,7 +94,7 @@ def validate_native(value, phase, commit):
     required = COMMON | ({"account_restart_persistence"} if phase == "restart" else set())
     if (not isinstance(cases, dict) or not isinstance(controls, dict)
             or any(cases.get(k) is not True for k in required)
-            or any(controls.get(k) is not True for k in CONTROLS)):
+            or any(controls.get(k) is not True for k in NATIVE_CONTROLS)):
         fail("FEATURE_NATIVE_CASE_MISSING_SKIPPED_OR_FAILED")
     if phase == "negative-control":
         if value.get("status") != "failed" or cases.get("forced_failure_tripwire") is not False:
@@ -200,10 +203,37 @@ def copy_application(executable, destination):
 
 def read_native(path):
     regular(path, MAX_JSON)
-    return json.loads(path.read_text(encoding="utf-8"))
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                fail("FEATURE_NATIVE_DUPLICATE_FIELD")
+            value[key] = item
+        return value
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
-def run_phase(executable, task, phase, address, nonce, capability, startup):
+def failure_diagnostic(evidence, phase, code):
+    # Export only names from this controller's fixed contract and booleans,
+    # never raw logs, profile paths, account metadata or arbitrary native text.
+    selected = {"phase": phase, "code": code, "native_receipt_present": False,
+                "failed_cases": [], "missing_cases": sorted(COMMON), "failed_controls": []}
+    try:
+        value = read_native(evidence / "fork-feature-acceptance-native.json")
+        if isinstance(value, dict):
+            cases = value.get("cases", {})
+            controls = value.get("negative_controls", {})
+            if isinstance(cases, dict) and isinstance(controls, dict):
+                selected.update(native_receipt_present=True,
+                    failed_cases=sorted(k for k in COMMON if k in cases and cases[k] is not True),
+                    missing_cases=sorted(k for k in COMMON if k not in cases),
+                    failed_controls=sorted(k for k in NATIVE_CONTROLS if controls.get(k) is not True))
+    except (OSError, ValueError):
+        pass
+    return selected
+
+
+def run_phase(executable, task, phase, address, nonce, capability, startup, failure_output):
     evidence = task / ("evidence-" + phase)
     evidence.mkdir()
     environment = startup.sanitized_child_environment(task / ("profile-" + phase), capability.system_root)
@@ -223,13 +253,23 @@ def run_phase(executable, task, phase, address, nonce, capability, startup):
             fail("FEATURE_NATIVE_PROCESS_TIMEOUT")
     finally:
         startup._stop_owned_process(process)
-    if exit_code != 0:
-        fail("FEATURE_NATIVE_PROCESS_FAILED")
-    network_control(address)
-    log = evidence / "test_log.txt"
-    regular(log, 2 * 1024 * 1024)
-    validate_log(log.read_text(encoding="utf-8-sig"), phase)
-    return read_native(evidence / "fork-feature-acceptance-native.json")
+    try:
+        if exit_code != 0:
+            fail("FEATURE_NATIVE_PROCESS_FAILED")
+        network_control(address)
+        log = evidence / "test_log.txt"
+        regular(log, 2 * 1024 * 1024)
+        validate_log(log.read_text(encoding="utf-8-sig"), phase)
+        result = read_native(evidence / "fork-feature-acceptance-native.json")
+        validate_native(result, phase, os.environ["GITHUB_SHA"])
+        return result
+    except (AcceptanceError, OSError, ValueError) as error:
+        code = str(error) if isinstance(error, AcceptanceError) else type(error).__name__
+        diagnostic = failure_diagnostic(evidence, phase, code)
+        failure_output.parent.mkdir(parents=True, exist_ok=True)
+        failure_output.write_text(json.dumps(diagnostic, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"feature_failure": diagnostic}))
+        raise
 
 
 def check(args):
@@ -278,7 +318,8 @@ def check(args):
             install_fence(name, selected)
         for phase in ("seed", "restart", "negative-control"):
             selected = negative if phase == "negative-control" else app
-            receipts[phase] = run_phase(selected, task, phase, address, nonce, capability, startup)
+            receipts[phase] = run_phase(selected, task, phase, address, nonce, capability, startup,
+                                       args.output.parent / "fork-feature-acceptance-failure.json")
             validate_native(receipts[phase], phase, args.expected_commit)
         if digest(executable) != source_digest or digest(app) != source_digest or digest(negative) != source_digest:
             fail("FEATURE_EXECUTABLE_CHANGED_DURING_TEST")

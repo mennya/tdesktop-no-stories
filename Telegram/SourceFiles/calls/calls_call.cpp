@@ -1467,6 +1467,11 @@ bool Call::checkCallFields(const MTPDphoneCallAccepted &call) {
 	return checkCallCommonFields(call);
 }
 
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+void Call::forkAcceptanceInjectState(State state) { setState(state); }
+bool Call::forkAcceptanceWaitingTrack() const { return _waitingTrack != nullptr; }
+#endif
+
 void Call::setState(State state) {
 	const auto was = _state.current();
 	if (was == State::Failed) {

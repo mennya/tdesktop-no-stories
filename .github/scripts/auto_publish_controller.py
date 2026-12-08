@@ -114,7 +114,7 @@ def ledger(state, config):
             if (not re.fullmatch(r"[0-9a-f]{32}", intent["id"]) or intent["action"] not in ACTIONS
                     or intent["status"] not in ("pending", "confirmed", "unknown")):
                 fail("AUTO_INTENT_INVALID")
-        inflight += record["status"] in ACTIVE
+        inflight += record["status"] in ACTIVE or record["status"] == "unknown"
     if inflight > 1:
         fail("MULTIPLE_ACTIVE_RELEASES")
     return copy.deepcopy(value)
@@ -372,6 +372,34 @@ def trusted_module(name, filename):
     sys.path.insert(0, str(ROOT / "Telegram/build/no-stories"))
     specification.loader.exec_module(module)
     return module
+
+
+def retained_anchors(seed, records):
+    anchors = {}
+    identities = {}
+    for anchor in seed:
+        if anchor.get("id") in anchors:
+            fail("DUPLICATE_RETAINED_VERIFIER")
+        anchors[anchor["id"]] = copy.deepcopy(anchor)
+    for record in records:
+        if record["status"] != "published":
+            continue
+        anchor = record.get("verifier_fixture")
+        if (not isinstance(anchor, dict) or anchor.get("source_commit") != record["request"]["head_sha"]
+                or "v" + anchor.get("version", "") != record["request"]["tag"]):
+            fail("PUBLISHED_VERIFIER_FIXTURE_NOT_RETAINED")
+        previous = anchors.get(anchor.get("id"))
+        if previous is not None and previous != anchor:
+            fail("RETAINED_VERIFIER_IDENTITY_CHANGED")
+        anchors[anchor["id"]] = copy.deepcopy(anchor)
+    if not 1 <= len(anchors) <= 32:
+        fail("RETAINED_VERIFIER_CAPACITY_REQUIRES_MAINTENANCE")
+    for anchor in anchors.values():
+        key = (anchor.get("source_commit"), anchor.get("fork_build"))
+        if key in identities:
+            fail("DUPLICATE_RETAINED_VERIFIER")
+        identities[key] = anchor["id"]
+    return sorted(anchors.values(), key=lambda a: (policy.stable_version("v" + a["version"]), a["fork_build"], a["source_commit"]))
 
 
 class GitHubBackend:
@@ -638,7 +666,7 @@ class GitHubBackend:
             report, report_hash = self.artifact(production, f"auto-production-{n}-{production['run_attempt']}", "auto-production.json")
             require_producer(report, production)
             first = production["run_number"] * 1000 + production["run_attempt"] * 10
-            if (report.get("schema") != 1 or report.get("kind") != "telegram-production-packages"
+            if (type(report.get("schema")) is not int or report["schema"] != 1 or report.get("kind") != "telegram-production-packages"
                     or report.get("repository") != REPOSITORY or report.get("source_commit") != request["head_sha"]
                     or report.get("build_kind") != "production" or report.get("version") != request["tag"][1:]
                     or report.get("bootstrap_build") != first or report.get("successor_build") != first + 1):
@@ -661,7 +689,7 @@ class GitHubBackend:
             require_jobs(self.jobs(staged), request["head_sha"], {"sign": set(), "verify-windows": set(), "publish": set()})
             report, report_hash = self.artifact(staged, f"auto-publication-stage-{staged['run_attempt']}", "auto-stage.json")
             require_producer(report, staged)
-            if (report.get("schema") != 1 or report.get("kind") != "telegram-auto-publication-stage"
+            if (type(report.get("schema")) is not int or report["schema"] != 1 or report.get("kind") != "telegram-auto-publication-stage"
                     or report.get("repository") != REPOSITORY or report.get("auto_request_id") != record["request_id"]
                     or report.get("auto_intent_id") != record.get("stage_intent_id", record["intent"]["id"]) or report.get("source_commit") != request["head_sha"]
                     or report.get("source_run") != evidence["production_identity"]["run_id"]
@@ -707,20 +735,15 @@ class GitHubBackend:
                 or "v" + installed["version"] != initial["tag"] or exe["sha256"] != initial["verifier_sha256"]):
             fail("INSTALLED_BASELINE_PIN_CHANGED")
         actual = self.published(published_anchor)
-        if actual["source_sha"] == installed["source_commit"] and actual["fork_build"] == installed["fork_build"]:
-            published = installed
-        else:
-            # The CAS ledger, not the static source file, carries each newly
-            # published verifier forward. Installed remains owner-confirmed.
-            state = watch.Store(self.http, watch.load_config(ROOT / ".github/release-watch-config.json")).load()
-            matches = [r for r in ledger(state, self.config)["records"].values() if r["status"] == "published"
-                       and r["request"]["head_sha"] == actual["source_sha"]]
-            if len(matches) != 1 or not matches[0].get("verifier_fixture"):
-                fail("PUBLISHED_VERIFIER_FIXTURE_NOT_RETAINED")
-            published = matches[0]["verifier_fixture"]
-            if published["fork_build"] != actual["fork_build"] or "v" + published["version"] != actual["tag"]:
-                fail("PUBLISHED_VERIFIER_FIXTURE_MISMATCH")
-        anchors = [installed] if installed["id"] == published["id"] else [installed, published]
+        # Preserve *every* previously published client. A client may skip any
+        # number of intermediate updates; fixture retention is not GC consent.
+        state = watch.Store(self.http, watch.load_config(ROOT / ".github/release-watch-config.json")).load()
+        retained = retained_anchors(seed["anchors"], ledger(state, self.config)["records"].values())
+        matches = [anchor for anchor in retained if anchor["source_commit"] == actual["source_sha"]
+                   and anchor["fork_build"] == actual["fork_build"] and "v" + anchor["version"] == actual["tag"]]
+        if len(matches) != 1:
+            fail("PUBLISHED_VERIFIER_FIXTURE_NOT_RETAINED")
+        published, anchors = matches[0], retained
         value = {"schema": 1, "repository": REPOSITORY, "contract": "native-feed-envelope-extraction-v1",
                  "installed_anchor": installed["id"], "published_anchor": published["id"], "anchors": anchors}
         self.compatibility.validate_baseline(value)
@@ -854,6 +877,23 @@ class GitHubBackend:
             branch = record["branch"] if action == "create_candidate" else RELEASE_BRANCH
             return {"action": action, "effect": "accepted"} if self.ref(branch) == request["head_sha"] else None
         if action in ("stage", "activate"):
+            if action == "activate":
+                # The feed is the effect. A runner can die after the feed flip
+                # and before uploading its receipt; confirm exact approved
+                # bytes by GET rather than repeating publication.
+                stage = record.get("stage_proof")
+                if stage and record.get("verifier_fixture"):
+                    anchor = {"source_sha": request["head_sha"], "tag": request["tag"],
+                              "fork_build": record["evidence"]["production_identity"]["fork_build"],
+                              "manifest_sha256": stage["feed_sha256"]}
+                    try:
+                        self.published(anchor)
+                    except ControllerError as error:
+                        if error.code != "PUBLIC_FEED_BASELINE_CHANGED":
+                            raise
+                    else:
+                        self.compatibility.fixture_asset(record["verifier_fixture"])
+                        return {"action": action, "effect": "published", "published_anchor": anchor}
             run = self.publisher_run(record, "stage" if action == "stage" else "activate-existing")
             if run is None:
                 return None
@@ -863,7 +903,7 @@ class GitHubBackend:
                 return {"waiting": True}
             result, _ = self.artifact(run, f"auto-publication-result-{run['run_attempt']}", "auto-publication-result.json")
             require_producer(result, run)
-            if (result.get("schema") != 1 or result.get("kind") != "telegram-auto-publication-result"
+            if (type(result.get("schema")) is not int or result["schema"] != 1 or result.get("kind") != "telegram-auto-publication-result"
                     or result.get("repository") != REPOSITORY or result.get("source_commit") != request["head_sha"]
                     or result.get("policy_sha256") != policy.policy_digest(self.config)
                     or result.get("signed_release_sha256") != record["evidence"]["signed_release_sha256"]
@@ -912,7 +952,7 @@ class GitHubBackend:
         return replacement
 
 
-def authorize(store, backend, config, *, request_id, intent_id, phase, env=None, now=None, signed_directory=None):
+def publisher_record(store, backend, config, *, request_id, intent_id, phase, env=None):
     env = os.environ if env is None else env
     records = ledger(store.load(), config)["records"]
     record = records.get(request_id)
@@ -928,6 +968,49 @@ def authorize(store, backend, config, *, request_id, intent_id, phase, env=None,
     current_run = backend.publisher_run(record, "stage" if phase == "stage" else "activate-existing")
     if current_run is None or str(current_run["id"]) != env.get("GITHUB_RUN_ID"):
         fail("EXACT_PUBLISHER_RUN_REQUIRED")
+    if backend.ref(RELEASE_BRANCH) != record["request"]["head_sha"] or backend.ref(record["branch"]) != record["request"]["head_sha"]:
+        fail("CURRENT_RELEASE_OR_CANDIDATE_MOVED")
+    return record
+
+
+def export_baseline(store, backend, config, *, request_id=None, intent_id=None, env=None):
+    """Export metadata only; this never authorizes signing or a feed mutation.
+
+    Automatic callers retain their exact intent checks. A manual hosted
+    publisher may read the same retained anchors while automatic publication is
+    disabled, so actual old-client integration can be checked before activation.
+    """
+    env = os.environ if env is None else env
+    if request_id is not None or intent_id is not None:
+        if not request_id or not intent_id:
+            fail("PARTIAL_AUTOMATIC_IDENTITY_REJECTED")
+        policy._digest(request_id)
+        if not isinstance(intent_id, str) or not re.fullmatch(r"[0-9a-f]{32}", intent_id):
+            fail("AUTOMATIC_INTENT_ID_INVALID")
+        record = ledger(store.load(), config)["records"].get(request_id)
+        phase = "stage" if record and (record.get("intent") or {}).get("action") == "stage" else "activate"
+        publisher_record(store, backend, config, request_id=request_id, intent_id=intent_id, phase=phase, env=env)
+    else:
+        if (env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_ENVIRONMENT") != "github-hosted"
+                or env.get("GITHUB_REPOSITORY") != REPOSITORY or env.get("GITHUB_REF") != "refs/heads/" + RELEASE_BRANCH
+                or env.get("GITHUB_WORKFLOW_REF") != REPOSITORY + "/" + PUBLISH_WORKFLOW + "@refs/heads/" + RELEASE_BRANCH
+                or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+                or not re.fullmatch(r"[1-9][0-9]{0,17}", env.get("GITHUB_RUN_ID", ""))
+                or not re.fullmatch(r"[1-9][0-9]?", env.get("GITHUB_RUN_ATTEMPT", ""))):
+            fail("TRUSTED_MANUAL_PUBLISHER_CONTEXT_REQUIRED")
+        head = policy._sha(env.get("GITHUB_SHA"))
+        run_id, attempt = int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"])
+        run = backend.api(f"repos/{REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}")
+        require_run(run, head=head, branch=RELEASE_BRANCH, path=PUBLISH_WORKFLOW, event="workflow_dispatch")
+        if run["id"] != run_id or run["run_attempt"] != attempt or run.get("status") != "in_progress":
+            fail("EXACT_RUNNING_MANUAL_PUBLISHER_REQUIRED")
+        if backend.ref(RELEASE_BRANCH) != head:
+            fail("CURRENT_MANUAL_PUBLISHER_HEAD_CHANGED")
+    return backend.runtime_baseline(ledger(store.load(), config)["published_anchor"])
+
+
+def authorize(store, backend, config, *, request_id, intent_id, phase, env=None, now=None, signed_directory=None):
+    record = publisher_record(store, backend, config, request_id=request_id, intent_id=intent_id, phase=phase, env=env)
     if phase == "activate":
         # Keep the stage's old nonce for proof lookup after replacing the active
         # intent with activation. The stage run itself is pinned in the record.
@@ -950,15 +1033,19 @@ def authorize(store, backend, config, *, request_id, intent_id, phase, env=None,
             "reason": decision["reason"], "source_commit": record["request"]["head_sha"]}
 
 
-def notify_failure(http, store, *, code, request_id=None, run_id=None):
+def notify_failure(http, store, *, code, request_id=None, run_id=None, source_sha=None, policy_sha256=None):
     if not isinstance(code, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{1,127}", code):
         fail("NOTICE_CODE_INVALID")
     if request_id is not None:
         policy._digest(request_id)
     if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", run_id):
         fail("NOTICE_RUN_ID_INVALID")
+    if request_id is None:
+        policy._sha(source_sha)
+        policy._digest(policy_sha256)
     state = store.load()
-    key = "auto-publication-failure:" + (request_id or run_id) + ":" + code
+    fallback = digest({"policy_sha256": policy_sha256, "source_sha": source_sha})
+    key = "auto-publication-failure:" + (request_id or fallback) + ":" + code
     url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}"
     sent = watch.deliver(http, store, state, key, "Telegram: автообновление остановлено",
                          "Автоматический выпуск остановился. Код: " + code + ". Неопределённые операции повторно не запускаются. Подробности по ссылке.", url)
@@ -990,15 +1077,16 @@ def main(argv=None):
         store = watch.Store(watch.Http(), watch.load_config(args.config))
         backend = GitHubBackend(args.repo, config) if args.command != "notify" else None
         if args.command == "notify":
-            result = notify_failure(watch.Http(), store, code=args.code, request_id=args.request_id, run_id=os.environ.get("GITHUB_RUN_ID"))
-        elif args.command in ("authorize", "baseline"):
+            result = notify_failure(watch.Http(), store, code=args.code, request_id=args.request_id, run_id=os.environ.get("GITHUB_RUN_ID"),
+                                    source_sha=os.environ.get("GITHUB_SHA"), policy_sha256=policy.policy_digest(config))
+        elif args.command == "baseline":
+            result = export_baseline(store, backend, config, request_id=args.request_id, intent_id=args.intent_id)
+        elif args.command == "authorize":
             if args.phase is None:
                 record = ledger(store.load(), config)["records"].get(args.request_id)
                 args.phase = "stage" if record and (record.get("intent") or {}).get("action") == "stage" else "activate"
             result = authorize(store, backend, config, request_id=args.request_id, intent_id=args.intent_id, phase=args.phase,
-                               signed_directory=args.signed_directory or (Path("signed-release") if args.command == "baseline" and args.phase == "activate" else None))
-            if args.command == "baseline":
-                result = backend.runtime_baseline(ledger(store.load(), config)["published_anchor"])
+                               signed_directory=args.signed_directory)
         else:
             controller = Controller(store, backend, config, controller_run=os.environ["GITHUB_RUN_ID"])
             planned = controller.plan(watch_run=args.watch_run, watch_attempt=args.watch_attempt) if args.command == "plan" else None

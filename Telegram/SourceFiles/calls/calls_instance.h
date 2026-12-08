@@ -114,6 +114,10 @@ public:
 	void showInfoPanel(not_null<Call*> call);
 	void showInfoPanel(not_null<GroupCall*> call);
 	[[nodiscard]] Call *currentCall() const;
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+	void forkAcceptanceCreateOutgoing(not_null<UserData*> user);
+	[[nodiscard]] int forkAcceptanceSoundEvents() const { return _forkAcceptanceSoundEvents; }
+#endif
 	[[nodiscard]] rpl::producer<Call*> currentCallValue() const;
 	[[nodiscard]] GroupCall *currentGroupCall() const;
 	[[nodiscard]] rpl::producer<GroupCall*> currentGroupCallValue() const;
@@ -229,6 +233,10 @@ private:
 	crl::time _lastServerConfigUpdateTime = 0;
 	base::weak_ptr<Main::Session> _serverConfigRequestSession;
 	std::weak_ptr<tgcalls::VideoCaptureInterface> _videoCapture;
+
+#ifdef TDESKTOP_FORK_FEATURE_ACCEPTANCE
+	int _forkAcceptanceSoundEvents = 0;
+#endif
 
 	std::unique_ptr<Call> _currentCall;
 	rpl::event_stream<Call*> _currentCallChanges;

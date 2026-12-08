@@ -23,10 +23,29 @@ def native(phase="seed"):
     return {"schema": 1, "contract": "fork-feature-acceptance-native-v1", "phase": phase,
             "source_commit": COMMIT, "build_marker": driver.MARKER,
             "status": "failed" if phase == "negative-control" else "passed",
-            "cases": cases, "negative_controls": {name: True for name in driver.CONTROLS}}
+            "cases": cases, "negative_controls": {name: True for name in driver.NATIVE_CONTROLS}}
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_failure_diagnostic_exports_only_known_case_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            evidence = Path(temporary)
+            value = native()
+            value["cases"]["stories_hidden"] = False
+            value["cases"]["untrusted_private_field"] = "MUST_NOT_EXPORT_THIS_VALUE"
+            (evidence / "fork-feature-acceptance-native.json").write_text(json.dumps(value))
+            result = driver.failure_diagnostic(evidence, "seed", "EXPECTED_FAILURE")
+            self.assertEqual(result["failed_cases"], ["stories_hidden"])
+            self.assertNotIn("untrusted_private_field", json.dumps(result))
+            self.assertNotIn("MUST_NOT_EXPORT_THIS_VALUE", json.dumps(result))
+
+    def test_duplicate_native_json_fields_refused(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "native.json"
+            path.write_text('{"status":"failed","status":"passed"}')
+            with self.assertRaisesRegex(driver.AcceptanceError, "DUPLICATE"):
+                driver.read_native(path)
+
     def test_complete_real_phase_contracts(self):
         for phase in ("seed", "restart", "negative-control"):
             self.assertEqual(driver.validate_native(native(phase), phase, COMMIT)["phase"], phase)
@@ -40,7 +59,7 @@ class ReceiptTests(unittest.TestCase):
                     driver.validate_native(receipt, "seed", COMMIT)
 
     def test_every_native_control_is_mandatory_and_strict_boolean(self):
-        for name in driver.CONTROLS:
+        for name in driver.NATIVE_CONTROLS:
             receipt = native()
             del receipt["negative_controls"][name]
             with self.subTest(name=name), self.assertRaises(driver.AcceptanceError):

@@ -132,7 +132,7 @@ def validate_stage(directory, compatibility, native_output, *, request_id, inten
     if native_output.read_bytes().strip() != b"Native signed-release checks: 16, failures: 0":
         fail("ACTUAL_NATIVE_SIGNATURE_CHECK_REQUIRED")
     report, anchors = read_json(compatibility), read_json(baseline)
-    if (report.get("schema") != 1 or report.get("contract") != "native-feed-envelope-extraction-v1"
+    if (type(report.get("schema")) is not int or report["schema"] != 1 or report.get("contract") != "native-feed-envelope-extraction-v1"
             or report.get("status") != "passed" or report.get("source_commit") != source_commit
             or report.get("baseline_sha256") != tools.sha256(baseline)
             or report.get("feed_sha256") != tools.sha256(directory / "fork-update.json")

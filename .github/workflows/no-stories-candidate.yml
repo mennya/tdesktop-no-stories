@@ -248,6 +248,15 @@ jobs:
           TDESKTOP_API_HASH: ''
         run: python TBuild/tdesktop/Telegram/build/no-stories/configure.py
 
+      - name: Compile the offline feature fixtures before the full application
+        if: inputs.verification_packages
+        env:
+          PIPELINE: validation
+          BUILD_KIND: verification
+          TDESKTOP_API_ID: ''
+          TDESKTOP_API_HASH: ''
+        run: python TBuild/tdesktop/Telegram/build/no-stories/build.py --target fork-feature-fixture-objects --max-failures 8
+
       - name: Build focused shipping updater tests
         env:
           PIPELINE: validation
@@ -346,6 +355,15 @@ jobs:
         run: |
           python TBuild/tdesktop/Telegram/build/no-stories/check_feature_acceptance.py --executable "$env:USERPROFILE/TBuild/tdesktop/out/Release/Telegram.exe" --expected-commit $env:EXPECTED_SOURCE --output feature-evidence/fork-feature-acceptance.json --launch
           if ($LASTEXITCODE -ne 0) { throw 'Actual fork feature acceptance failed.' }
+
+      - name: Retain bounded feature failure diagnostics
+        if: always() && inputs.verification_packages && hashFiles('feature-evidence/fork-feature-acceptance-failure.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fork-feature-acceptance-failure-${{ github.run_number }}-${{ github.run_attempt }}
+          path: feature-evidence/fork-feature-acceptance-failure.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Retain actual fork feature evidence
         if: always() && inputs.verification_packages && hashFiles('feature-evidence/fork-feature-acceptance.json') != ''
