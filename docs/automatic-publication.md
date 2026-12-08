@@ -121,6 +121,10 @@ restrictions are separate owner-controlled setup steps.
    delivery is disabled, with no subscribed events and no OAuth-on-install flow.
    The manifest is not a hosted registration/callback service; do not send a
    registration code or generated key to the repository URL.
+   The template name is `mennya Telegram release operator` (32 characters).
+   GitHub limits App names to 34 characters and requires global uniqueness; if
+   that name is taken, choose another unique name within the limit. The configured
+   numeric App ID, rather than its display name, identifies the operator.
 2. Grant only repository Contents: read and write and Actions: read-only at App
    registration. Confirm that the installed App also has no Actions write grant;
    changing only the workflow token inputs is insufficient.

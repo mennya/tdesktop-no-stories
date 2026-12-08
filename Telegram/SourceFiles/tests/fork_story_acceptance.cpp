@@ -287,7 +287,7 @@ void AppendForkStoryAcceptance(
 			PrepareMenu(state->dialogsMenu);
 			Window::FillDialogsEntryMenu(Controller(state->owner), {
 				.key = state->owner->data().history(state->peer),
-				.section = Dialogs::EntryState::Section::ChatsList,
+				.section = Dialogs::EntryState::Section::ContextMenu,
 			}, AddAction(state->dialogsMenu));
 			state->context = NoStoryActions(state->dialogsMenu);
 			record("stories_context_hidden", state->context);

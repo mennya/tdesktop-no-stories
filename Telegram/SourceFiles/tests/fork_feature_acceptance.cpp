@@ -30,6 +30,7 @@
 #include "data/data_changes.h"
 #include "data/notify/data_notify_settings.h"
 #include "dialogs/dialogs_widget.h"
+#include "dialogs/dialogs_key.h"
 #include "dialogs/dialogs_main_list.h"
 #include "dialogs/ui/dialogs_stories_list.h"
 #include "history/history.h"
@@ -75,13 +76,6 @@
 #include <QtNetwork/QTcpSocket>
 #include <cmath>
 
-namespace Window {
-void PeerMenuAddStrictMuteAction(
-    not_null<SessionController*> controller,
-    not_null<PeerData*> peer,
-    const PeerMenuCallback &addAction);
-} // namespace Window
-
 namespace Test {
 namespace {
 constexpr auto kSelfA = uint64(910001);
@@ -103,6 +97,7 @@ struct State {
     History *history = nullptr;
     HistoryItem *message = nullptr;
     QPointer<Ui::Menu::ItemBase> action;
+    int strictMuteActionCount = 0;
     base::unique_qptr<Ui::PopupMenu> menu;
     Ui::PeerUserpicView photoView;
     std::shared_ptr<QImage> lateView;
@@ -125,6 +120,15 @@ struct State {
     bool surfaceRestored[3] = {};
     bool switchA = false;
     bool switchB = false;
+    bool mutedCallSilent = false;
+    bool mutedCallNoSound = false;
+    bool normalCallRings = false;
+    bool midRingStopped = false;
+    bool midRingLatched = false;
+    bool establishedCallExempt = false;
+    bool outgoingCallExempt = false;
+    int mutedCallSoundBefore = 0;
+    int outgoingCallSoundBefore = 0;
     std::unique_ptr<QWidget> canvas;
     uint64 anchor = 0;
     crl::time flushStarted = 0;
@@ -673,13 +677,25 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
             const auto controller = Core::App().activePrimaryWindow()->sessionController();
             s->menu = base::make_unique_q<Ui::PopupMenu>(Core::App().activePrimaryWindow()->widget());
             const auto add = Ui::Menu::CreateAddActionCallback(s->menu.get());
-            Window::PeerMenuAddStrictMuteAction(controller, s->peerA,
-                Ui::Menu::MenuCallback([&](Ui::Menu::MenuCallback::Args &&args) {
-                    const auto item = add(std::move(args));
+            const auto label = tr::lng_strict_mute_enable(tr::now);
+            s->action = nullptr;
+            s->strictMuteActionCount = 0;
+            // Build the actual public dialogs-entry menu. Its private strict-
+            // mute helper is intentionally not an external callable symbol.
+            Window::FillDialogsEntryMenu(controller, {
+                .key = s->history,
+                .section = Dialogs::EntryState::Section::ContextMenu,
+            }, Window::PeerMenuCallback([s, add, label](Ui::Menu::MenuCallback::Args &&args) {
+                const auto item = add(std::move(args));
+                if (item && !item->isSeparator() && item->text() == label) {
                     s->action = item;
-                    return item;
-                }));
-            if (s->action) s->action->trigger();
+                    ++s->strictMuteActionCount;
+                }
+                return item;
+            }));
+            const auto exactAction = s->strictMuteActionCount == 1 && s->action;
+            Check(exactAction, u"actual dialogs menu has exactly one strict-mute enable action"_q);
+            if (exactAction) s->action->trigger();
         },
         .until = [=] {
             const auto box = FindFirst<Ui::GenericBox>(Core::App().activePrimaryWindow()->widget());
@@ -688,7 +704,8 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
         .then = [=] {
             const auto box = FindFirst<Ui::GenericBox>(Core::App().activePrimaryWindow()->widget());
             const auto clicked = ClickBoxButton(box, tr::lng_strict_mute_enable(tr::now));
-            Record(s, "strict_mute_menu", clicked && Main::IsStrictMuted(s->peerA));
+            Record(s, "strict_mute_menu", s->strictMuteActionCount == 1
+                && clicked && Main::IsStrictMuted(s->peerA));
         },
     });
     runner->add({
@@ -811,54 +828,107 @@ void SetupForkFeatureAcceptance(not_null<Runner*> runner) {
         },
     });
     runner->add({
-        .name = u"fork acceptance: real incoming-call instance and panel"_q,
+        .name = u"fork acceptance: muted incoming call stays silent"_q,
         .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return !Core::App().calls().currentCall(); },
         .then = [=] {
             auto &session = s->a->session();
             auto &calls = Core::App().calls();
             session.strictMute().set(s->peerA, true);
-            const auto soundBefore = calls.forkAcceptanceSoundEvents();
+            s->mutedCallSoundBefore = calls.forkAcceptanceSoundEvents();
             InjectIncoming(&session, kOther, 810001);
-            auto call = calls.currentCall();
-            const auto initiallySilent = call && call->incomingNotificationsSuppressed()
+            const auto call = calls.currentCall();
+            s->mutedCallSilent = call && call->incomingNotificationsSuppressed()
                 && !call->forkAcceptanceWaitingTrack() && !calls.hasVisiblePanel(&session);
+            Check(s->mutedCallSilent, u"muted incoming call has no waiting track or panel"_q);
             if (call) {
                 call->forkAcceptanceInjectState(Calls::Call::ExchangingKeys);
                 call->forkAcceptanceInjectState(Calls::Call::Busy);
                 call->forkAcceptanceInjectState(Calls::Call::Ended);
             }
-            const auto noMutedSound = calls.forkAcceptanceSoundEvents() == soundBefore;
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: normal incoming call and mid-ring mute latch"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        // Ended remains Instance::currentCall until the real delegate's queued
+        // cleanup runs. Wait for that lifecycle, never replace/destroy a call in
+        // the fixture or send the next incoming update while it is still busy.
+        .until = [=] { return !Core::App().calls().currentCall(); },
+        .then = [=] {
+            auto &session = s->a->session();
+            auto &calls = Core::App().calls();
+            s->mutedCallNoSound = calls.forkAcceptanceSoundEvents() == s->mutedCallSoundBefore;
+            Check(s->mutedCallNoSound, u"muted call transitions and cleanup produce no sound event"_q);
             session.strictMute().set(s->peerA, false);
             InjectIncoming(&session, kOther, 810002);
-            call = calls.currentCall();
-            const auto normal = call && !call->incomingNotificationsSuppressed()
+            const auto call = calls.currentCall();
+            s->normalCallRings = call && !call->incomingNotificationsSuppressed()
                 && call->forkAcceptanceWaitingTrack() && calls.hasVisiblePanel(&session);
-            Control(s, "incoming_call_rings", normal);
+            Control(s, "incoming_call_rings", s->normalCallRings);
             session.strictMute().set(s->peerA, true);
-            const auto stopped = call && call->incomingNotificationsSuppressed()
+            s->midRingStopped = call && call->incomingNotificationsSuppressed()
                 && !call->forkAcceptanceWaitingTrack() && !calls.hasVisiblePanel(&session);
             session.strictMute().set(s->peerA, false);
-            const auto latched = call && call->incomingNotificationsSuppressed()
+            s->midRingLatched = call && call->incomingNotificationsSuppressed()
                 && !call->forkAcceptanceWaitingTrack() && !calls.hasVisiblePanel(&session);
+            Check(s->midRingStopped && s->midRingLatched,
+                u"mid-ring mute stops attention and remains latched after unmute"_q);
             if (call) call->forkAcceptanceInjectState(Calls::Call::Ended);
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: established call remains available"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return !Core::App().calls().currentCall(); },
+        .then = [=] {
+            auto &session = s->a->session();
+            auto &calls = Core::App().calls();
             InjectIncoming(&session, kOther, 810003);
-            call = calls.currentCall();
+            const auto call = calls.currentCall();
             if (call) call->forkAcceptanceInjectState(Calls::Call::Established);
             session.strictMute().set(s->peerA, true);
-            const auto established = call && !call->incomingNotificationsSuppressed()
+            s->establishedCallExempt = call && !call->incomingNotificationsSuppressed()
                 && call->state() == Calls::Call::Established && calls.hasVisiblePanel(&session);
+            Check(s->establishedCallExempt, u"strict mute preserves an established call and its panel"_q);
             if (call) call->forkAcceptanceInjectState(Calls::Call::Ended);
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: outgoing call remains available and audible"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return !Core::App().calls().currentCall(); },
+        .then = [=] {
+            auto &session = s->a->session();
+            auto &calls = Core::App().calls();
             calls.forkAcceptanceCreateOutgoing(s->peerA);
-            call = calls.currentCall();
-            const auto outgoingBefore = calls.forkAcceptanceSoundEvents();
+            const auto call = calls.currentCall();
+            s->outgoingCallSoundBefore = calls.forkAcceptanceSoundEvents();
             const auto outgoing = call && call->type() == Calls::Call::Type::Outgoing
-                && !call->incomingNotificationsSuppressed() && calls.hasVisiblePanel(&session);
-            if (call) {
-                call->forkAcceptanceInjectState(Calls::Call::ExchangingKeys);
-                call->forkAcceptanceInjectState(Calls::Call::Ended);
-            }
-            Record(s, "strict_mute_calls", initiallySilent && noMutedSound && normal && stopped && latched
-                && established && outgoing && calls.forkAcceptanceSoundEvents() > outgoingBefore);
+                && !call->incomingNotificationsSuppressed();
+            // createCall starts in WaitingUserConfirmation, which inCall()
+            // intentionally excludes even while its confirmation panel exists.
+            // Observe the active outgoing panel and connecting sound only after
+            // the genuine state transition, without requesting permissions.
+            if (call) call->forkAcceptanceInjectState(Calls::Call::ExchangingKeys);
+            s->outgoingCallExempt = outgoing && call->state() == Calls::Call::ExchangingKeys
+                && !call->incomingNotificationsSuppressed() && calls.hasVisiblePanel(&session)
+                && calls.forkAcceptanceSoundEvents() > s->outgoingCallSoundBefore;
+            Check(s->outgoingCallExempt, u"strict mute preserves outgoing panel and connecting sound"_q);
+            if (call) call->forkAcceptanceInjectState(Calls::Call::Ended);
+        },
+    });
+    runner->add({
+        .name = u"fork acceptance: observe final call cleanup and complete mute matrix"_q,
+        .skipReason = [=] { return Unavailable(s); },
+        .until = [=] { return !Core::App().calls().currentCall(); },
+        .then = [=] {
+            auto &calls = Core::App().calls();
+            Record(s, "strict_mute_calls", s->mutedCallSilent && s->mutedCallNoSound
+                && s->normalCallRings && s->midRingStopped && s->midRingLatched
+                && s->establishedCallExempt && s->outgoingCallExempt
+                && calls.forkAcceptanceSoundEvents() > s->outgoingCallSoundBefore
+                && !calls.hasVisiblePanel(&s->a->session()));
         },
     });
     // Let normal Storage::Account timers flush before the runner's ordinary quit;

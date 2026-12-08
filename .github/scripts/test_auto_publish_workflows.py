@@ -374,6 +374,14 @@ class AppManifestTests(unittest.TestCase):
         self.assertEqual(value["url"], "https://github.com/" + REPOSITORY)
         self.assertFalse(set(value) & {"private_key", "token", "client_secret", "repository_selection"})
 
+    def test_manifest_name_fits_github_registration_limit(self):
+        value = json.loads(read(".github/release-operator-app-manifest.json"))
+        name = value["name"]
+        self.assertIsInstance(name, str)
+        self.assertEqual(name, name.strip())
+        self.assertGreater(len(name), 0)
+        self.assertLessEqual(len(name), 34)
+
     def test_policy_pin_is_canonical_digest_not_json_file_bytes(self):
         import auto_publish_policy as policy
         value = policy.load_policy()

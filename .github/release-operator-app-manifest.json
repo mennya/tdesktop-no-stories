@@ -1,5 +1,5 @@
 {
-  "name": "Telegram No Stories release operator",
+  "name": "mennya Telegram release operator",
   "url": "https://github.com/mennya/tdesktop-no-stories",
   "description": "Repository-scoped operator for reviewed strict Telegram patch-release automation.",
   "public": false,
