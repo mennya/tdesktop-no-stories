@@ -190,7 +190,7 @@ bool Initials(const QImage &image, not_null<PeerData*> peer, int referenceSize =
     empty.paintCircle(painter, 0, 0, full, full);
     painter.end();
     if (full != size) expected = expected.scaled(size, size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    const auto near = [](QColor a, QColor b, int tolerance) {
+    const auto colorsClose = [](QColor a, QColor b, int tolerance) {
         return std::abs(a.red() - b.red()) <= tolerance
             && std::abs(a.green() - b.green()) <= tolerance
             && std::abs(a.blue() - b.blue()) <= tolerance
@@ -205,8 +205,8 @@ bool Initials(const QImage &image, not_null<PeerData*> peer, int referenceSize =
             if (dx * dx + dy * dy > size * size * 0.18) continue;
             const auto actual = image.pixelColor(x, y);
             ++compared;
-            if (near(actual, expected.pixelColor(x, y), 3)) ++matched;
-            if (near(actual, foreground, 3)) {
+            if (colorsClose(actual, expected.pixelColor(x, y), 3)) ++matched;
+            if (colorsClose(actual, foreground, 3)) {
                 ++glyphs;
                 bounds = bounds.united(QRect(x, y, 1, 1));
             }
