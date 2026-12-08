@@ -17,6 +17,7 @@
 #include "dialogs/dialogs_widget.h"
 #include "dialogs/ui/dialogs_stories_list.h"
 #include "history/history.h"
+#include "history/view/history_view_top_bar_widget.h"
 #include "info/profile/info_profile_top_bar.h"
 #include "info/profile/info_profile_top_bar_action_button.h"
 #include "info/profile/info_profile_widget.h"
@@ -70,6 +71,7 @@ struct StoryState {
 	bool noRing = false;
 	bool normalUserpic = false;
 	bool selfProfile = false;
+	bool selfHistoryAbsentBeforeClick = false;
 	bool liveSource = false;
 	bool live = false;
 };
@@ -92,6 +94,17 @@ struct StoryState {
 		const auto state = bar->forkStoryAcceptanceSnapshot();
 		if (bar->isVisible() && state.peer == peer && state.profileSource
 			&& state.userpicButton && state.userpicGeometry.isValid()) {
+			return bar;
+		}
+	}
+	return nullptr;
+}
+
+[[nodiscard]] HistoryView::TopBarWidget *FindVisibleHistoryBar(not_null<PeerData*> peer) {
+	const auto window = WindowWidget();
+	if (!window) return nullptr;
+	for (const auto bar : FindAll<HistoryView::TopBarWidget>(window)) {
+		if (bar->isVisible() && !bar->rect().isEmpty() && bar->forkAcceptancePeer() == peer) {
 			return bar;
 		}
 	}
@@ -398,13 +411,18 @@ void AppendForkStoryAcceptance(
 			// whose normal action is Message. Set Photo belongs to Source::Stories
 			// and is not an ordinary-Profile control. Keep the actual absence and
 			// menu checks, then prove the ordinary action with genuine Qt input.
+			// Info::WrapWidget already reports its peer's history as activeChat()
+			// while showing Profile. A controller key alone cannot prove Message
+			// navigated anywhere. Require the actual self-history surface to be
+			// absent before the click and visibly present after the transition.
+			state->selfHistoryAbsentBeforeClick = !FindVisibleHistoryBar(state->owner->user());
 			state->selfProfile = message && ordinaryMessages == 1 && view.profileSource
 				&& view.peer == state->owner->user() && view.userpicButton
 				&& view.userpicButton->isVisible() && !addStory && !view.hasOutline
-				&& NoStoryActions(state->selfMenu, false);
+				&& NoStoryActions(state->selfMenu, false) && state->selfHistoryAbsentBeforeClick;
 			if (message) Click(message);
 			// The click may replace/delete this profile: retain no widget across
-			// the event-loop turn, observe the real controller target afterwards.
+			// the event-loop turn, observe the actual visible history afterwards.
 			state->changedAt = crl::now();
 		},
 	});
@@ -414,14 +432,17 @@ void AppendForkStoryAcceptance(
 		.until = [=] {
 			const auto controller = Controller(state->owner);
 			return controller && Settled(state)
-				&& controller->activeChatCurrent().peer() == state->owner->user();
+				&& controller->activeChatCurrent().peer() == state->owner->user()
+				&& FindVisibleHistoryBar(state->owner->user());
 		},
 		.then = [=] {
 			const auto controller = Controller(state->owner);
 			const auto key = controller ? controller->activeChatCurrent() : Dialogs::Key();
 			const auto history = key.history();
-			state->selfProfile &= controller && history && key.peer() == state->owner->user()
-				&& history->peer == state->owner->user();
+			const auto visibleHistory = FindVisibleHistoryBar(state->owner->user());
+			state->selfProfile &= state->selfHistoryAbsentBeforeClick && controller && history
+				&& key.peer() == state->owner->user() && history->peer == state->owner->user()
+				&& visibleHistory && visibleHistory->forkAcceptancePeer() == history->peer;
 			record("stories_self_profile_hidden", state->selfProfile);
 			record("stories_hidden", state->fixture && state->dialogs && state->context
 				&& state->profileHidden && state->noRing && state->normalUserpic
