@@ -1,14 +1,14 @@
 {
   "failures": {},
   "installed_tag": "v7.5.1",
-  "last_check_at": "2026-12-07T05:50:13+00:00",
+  "last_check_at": "2026-12-09T07:57:48+00:00",
   "last_counts": {
-    "changed": 0,
+    "changed": 1,
     "deferred": 0,
-    "model_calls": 0,
+    "model_calls": 1,
     "notifications": 0,
     "preparations_ready": 0,
-    "sources": 11
+    "sources": 2
   },
   "last_status": "ok",
   "outbox": {
