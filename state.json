@@ -1,6 +1,6 @@
 {
   "failures": {},
-  "installed_tag": "v7.3.3",
+  "installed_tag": "v7.5.1",
   "last_check_at": "2026-12-07T05:50:13+00:00",
   "last_counts": {
     "changed": 0,
@@ -32,6 +32,24 @@
       "status": "sent",
       "url": "https://github.com/telegramdesktop/tdesktop/releases/tag/v7.5.1"
     }
+  },
+  "preparations": {
+    "observations": {
+      "release:v7.5.2:b2e9d1ae2ca458f555decd5d0231a5c70542bad954f32d47c5a0cb0480629106": {
+        "category": "minor",
+        "complete": true,
+        "fingerprint": "b2e9d1ae2ca458f555decd5d0231a5c70542bad954f32d47c5a0cb0480629106",
+        "id": "release:v7.5.2",
+        "important": false,
+        "observed_at": "2026-12-09T07:57:48Z",
+        "published_at": "2026-12-08T20:47:18Z",
+        "reason_ru": "Изменения относятся к News; перечисленные исправления сбоев и ошибок не уточнены. Существенных улучшений обычных сообщений, звонков или совместимости Windows не указано.",
+        "security": false,
+        "summary_ru": "Обновление News: выбор каналов по папкам, скрытие каналов из For You, автоперевод публикаций и отдельное окно.",
+        "tag": "v7.5.2"
+      }
+    },
+    "schema": 1
   },
   "reviewed": {
     "release:v7.3.3": "aa16746644b01f1a986bb0d08d53c79effffed2ca827af53d792bc0a2d48c095",
